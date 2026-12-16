@@ -110,7 +110,7 @@ def rows(ledger, sql, *args):
     return [dict(row) for row in ledger.connection.execute(sql, args)]
 
 
-def test_v2_database_upgrades_to_v3(tmp_path):
+def test_v2_database_upgrades_to_latest(tmp_path):
     path = db_path(tmp_path)
     path.parent.mkdir(parents=True)
     with closing(sqlite3.connect(path)) as old:
@@ -119,7 +119,7 @@ def test_v2_database_upgrades_to_v3(tmp_path):
         old.execute("PRAGMA user_version = 2")
         old.commit()
     with Ledger(tmp_path) as upgraded:
-        assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
         columns = {row[1] for row in upgraded.connection.execute("PRAGMA table_info(battle_heroes)")}
         assert {"hero_id", "joined_turn", "healing", "died_turn"} <= columns
         assert upgraded.connection.execute("SELECT COUNT(*) FROM battle_actions").fetchone()[0] == 0
@@ -299,6 +299,7 @@ def test_ledger_queries(tmp_path, ledger):
     ledger.import_journal()
     assert [b["encounter"] for b in ledger.find_battles(encounter="hydra")["battles"]] == ["hydra:hard"]
     assert len(ledger.find_battles(champion="alp")["battles"]) == 2
+    assert {b["player_team"] for b in ledger.find_battles()["battles"]} == {1}
     assert len(ledger.find_battles(champion="900")["battles"]) == 2
     assert [b["result"] for b in ledger.find_battles(result="win")["battles"]] == ["win"]
     assert ledger.find_battles(since="2999-01-01")["battles"] == []
@@ -422,7 +423,7 @@ def test_failed_migration_rolls_back_and_can_be_retried(tmp_path, monkeypatch):
         Ledger(tmp_path)
     monkeypatch.undo()
     with Ledger(tmp_path) as retried:
-        assert retried.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert retried.connection.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
 
 
 def test_hero_id_zero_and_since_validation(tmp_path, ledger):

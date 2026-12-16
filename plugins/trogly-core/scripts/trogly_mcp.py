@@ -249,7 +249,7 @@ def find_battles(
     """List recorded battles, newest first, each with its id for battle_stats and battle_actions.
 
     encounter: stage:<stage id>, hydra:<normal|hard|brutal|nightmare>, chimera:<difficulty>, clan_boss:<difficulty>,
-    arena:..., or general:<label>; a bare kind such as "hydra" finds every difficulty. Clan Boss fights are stored
+    arena:tag|live, or general:<label>; a bare kind such as "hydra" finds every difficulty. Clan Boss fights are stored
     as general:clan_boss (the game's boss id does not give the difficulty), and a bare "clan_boss" finds them. champion: a champion's name
     (part of it), account id, or the game's type id; finds battles it took part in, enemies included. result: win,
     loss, finished (boss fights, scored by damage), or abandoned. since: a date YYYY-MM-DD or a full time. Run import_battles first
@@ -264,7 +264,8 @@ def battle_stats(battle_id: int) -> dict[str, Any]:
     """One battle in full except the action log: the battle row (encounter, result, turns, rounds, time) and every
     hero sorted by team and slot with damage dealt, damage taken, healing, deaths, turns taken, and the turn each
     died. A Hydra head that died and grew back appears twice (joined_turn says when the new one arrived). Totals match
-    the game's result screen. Team 1 is the player's team. Use battle_actions for individual hits.
+    the game's result screen. The battle row's player_team (1 or 2) is the player's side; older rows without one were
+    team 1. Use battle_actions for individual hits.
     """
     return _answer(lambda: with_ledger(lambda ledger: ledger.battle_stats(battle_id)))
 

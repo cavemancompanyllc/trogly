@@ -21,6 +21,7 @@ ACTIONS_SUFFIX = ".actions.jsonl"
 DEFAULT_KEEP_ACTIONS_DAYS = 90
 HYDRA_DIFFICULTIES = ("normal", "hard", "brutal", "nightmare")
 CHIMERA_DIFFICULTIES = ("easy", "normal", "hard", "brutal", "nightmare", "ultra_nightmare")
+ARENA_KINDS = {4: "arena:tag", 6: "arena:live"}
 RESULTS = ("win", "loss", "finished", "abandoned")
 
 # Sidecar keys stored as columns on battle_actions; every other key goes to extra_json.
@@ -107,6 +108,10 @@ def _encounter(battle: dict[str, Any]) -> tuple[str, str | None]:
     if battle.get("alliance_boss_id") is not None:
         # The game's boss id doesn't say which difficulty it was, and "clan_boss:unknown" is not a valid encounter.
         return "general:clan_boss", None
+    # Kinds seen on real battles; other kinds (classic arena among them) stay stage:<id> until someone confirms them.
+    arena = ARENA_KINDS.get(battle.get("kind_id")) if isinstance(battle.get("kind_id"), int) else None
+    if arena:
+        return arena, None
     stage = battle.get("stage_id")
     if isinstance(stage, int) and not isinstance(stage, bool):
         return f"stage:{stage}", None
@@ -209,7 +214,7 @@ def parse_battle(turn_path: Path, actions_path: Path) -> dict[str, Any]:
         "end": end,
         "encounter": encounter,
         "difficulty": difficulty,
-        "result": _result(end, boss, heroes),
+        "boss": boss,
         "heroes": heroes,
         "actions": actions,
     }
@@ -245,7 +250,7 @@ def _add_hero(heroes: dict[Any, dict[str, Any]], hero: Any, joined_turn: Any, ma
     })
 
 
-def _result(end: dict[str, Any] | None, boss: bool, heroes: dict[Any, dict[str, Any]]) -> str | None:
+def _result(end: dict[str, Any] | None, boss: bool, heroes: dict[Any, dict[str, Any]], player_team: int = 1) -> str | None:
     if end is None:
         return None
     if end.get("give_up"):
@@ -255,9 +260,10 @@ def _result(end: dict[str, Any] | None, boss: bool, heroes: dict[Any, dict[str, 
     teams: dict[int, list[bool]] = {1: [], 2: []}
     for hero in heroes.values():
         teams[hero["team"]].append(hero["dead_at_end"])
-    if teams[2] and all(teams[2]):
+    other = 3 - player_team
+    if teams[other] and all(teams[other]):
         return "win"
-    if teams[1] and all(teams[1]):
+    if teams[player_team] and all(teams[player_team]):
         return "loss"
     return None
 
@@ -300,18 +306,21 @@ def _store(connection: sqlite3.Connection, parsed: dict[str, Any], relative_path
     duration = (ended_ms - battle["utc_ms"]) / 1000 if isinstance(ended_ms, (int, float)) else None
     snapshot_id = _snapshot_at(connection, started_at)
     champions = _snapshot_champions(connection, snapshot_id)
+    player_team = _player_team(connection, snapshot_id, started_at, parsed["heroes"])
+    result = _result(parsed["end"], parsed["boss"], parsed["heroes"], player_team)
     with connection:
         battle_id = connection.execute(
             "INSERT INTO battles (started_at, ended_at, encounter, stage_id, kind_id, difficulty, result,"
             " duration_seconds, ended_turn, rounds, give_up, complete, opponent_json, snapshot_id, source,"
-            " action_log_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'journal', ?)",
+            " action_log_path, player_team) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'journal', ?, ?)",
             (started_at, _iso(ended_ms), parsed["encounter"], battle.get("stage_id"), battle.get("kind_id"),
-             parsed["difficulty"], parsed["result"], duration, end.get("turn"), end.get("round"),
-             int(bool(end.get("give_up"))), int(bool(end.get("complete"))), snapshot_id, relative_path),
+             parsed["difficulty"], result, duration, end.get("turn"), end.get("round"),
+             int(bool(end.get("give_up"))), int(bool(end.get("complete"))), snapshot_id, relative_path,
+             player_team),
         ).lastrowid
         for hero in parsed["heroes"].values():
             champion_id, artifact_ids, stats = None, None, None
-            if hero["team"] == 1:
+            if hero["team"] == player_team:
                 stats = json.dumps({"spd": hero["spd"], "max_hp": hero["max_hp"]})
                 matches = champions.get(hero["type_id"], []) if hero["type_id"] is not None else []
                 if len(matches) == 1:
@@ -353,6 +362,38 @@ def _snapshot_at(connection: sqlite3.Connection, started_at: str) -> int | None:
         if read <= start and (best is None or read > best[0]):
             best = (read, row["id"])
     return best[1] if best else None
+
+
+def _player_team(connection: sqlite3.Connection, snapshot_id: int | None, started_at: str,
+                 heroes: dict[Any, dict[str, Any]]) -> int:
+    """The side with strictly more heroes whose type_id is one of the player's champions; team 1 on a tie or no data.
+
+    Uses the snapshot at/before the battle when it has type_ids. Older snapshots predate type_id, so otherwise the
+    nearest snapshot on either side of the start that has them is used.
+    """
+    types = {row[0] for row in connection.execute(
+        "SELECT type_id FROM snapshot_champions WHERE snapshot_id = ? AND type_id IS NOT NULL", (snapshot_id,)
+    )} if snapshot_id is not None else set()
+    if not types:
+        start, best = _parse_time(started_at), None
+        for row in connection.execute(
+            "SELECT s.id, s.read_at FROM snapshots s WHERE EXISTS"
+            " (SELECT 1 FROM snapshot_champions c WHERE c.snapshot_id = s.id AND c.type_id IS NOT NULL)"
+        ):
+            try:
+                gap = abs((_parse_time(row["read_at"]) - start).total_seconds())
+            except ValueError:
+                continue
+            if best is None or gap < best[0]:
+                best = (gap, row["id"])
+        if best:
+            types = {row[0] for row in connection.execute(
+                "SELECT type_id FROM snapshot_champions WHERE snapshot_id = ? AND type_id IS NOT NULL", (best[1],))}
+    counts = {1: 0, 2: 0}
+    for hero in heroes.values():
+        if hero["type_id"] in types:
+            counts[hero["team"]] += 1
+    return 2 if counts[2] > counts[1] else 1
 
 
 def _snapshot_champions(connection: sqlite3.Connection, snapshot_id: int | None) -> dict[Any, list[sqlite3.Row]]:
@@ -455,8 +496,9 @@ def find_battles(connection: sqlite3.Connection, encounter: str | None, champion
     limit = max(1, min(int(limit or 20), 200))
     rows = connection.execute(
         "SELECT b.id, b.started_at, b.encounter, b.result, b.duration_seconds, b.rounds, b.ended_turn, b.source,"
+        " b.player_team,"
         " (SELECT COUNT(*) FROM battle_heroes h WHERE h.battle_id = b.id) AS heroes,"
-        " (SELECT SUM(damage_dealt) FROM battle_heroes h WHERE h.battle_id = b.id AND h.team = 1)"
+        " (SELECT SUM(damage_dealt) FROM battle_heroes h WHERE h.battle_id = b.id AND h.team = COALESCE(b.player_team, 1))"
         f" AS team_damage FROM battles b{where} ORDER BY b.started_at DESC, b.id DESC LIMIT ?",
         (*args, limit),
     ).fetchall()

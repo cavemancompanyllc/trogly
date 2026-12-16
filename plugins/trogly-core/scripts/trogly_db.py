@@ -233,6 +233,14 @@ MIGRATIONS = [
     PRAGMA user_version = 3;
     COMMIT;
     """,
+    # Which side of a journal battle is the player's (live Arena can put the player on either). NULL on older rows
+    # means team 1, the only side older imports assumed.
+    """
+    BEGIN;
+    ALTER TABLE battles ADD COLUMN player_team INTEGER;
+    PRAGMA user_version = 4;
+    COMMIT;
+    """,
 ]
 
 
