@@ -466,3 +466,34 @@ def test_end_line_without_dead_flag_uses_last_turn_flag(tmp_path, ledger):
     assert (heroes[7]["deaths"], heroes[7]["died_turn"]) == (1, 2)
     assert heroes[1]["died_turn"] is None
     assert rows(ledger, "SELECT result FROM battles")[0]["result"] == "win"
+
+
+def test_refresh_account_also_imports_recorded_battles(tmp_path, monkeypatch):
+    monkeypatch.setenv("TROGLY_HOME", str(tmp_path))
+    import trogly_mcp
+
+    write_state(tmp_path, STATE)
+    monkeypatch.setattr(trogly_mcp.trogly_state, "refresh_account", lambda agent: {"refreshed": True})
+    hydra_pair(tmp_path)
+
+    first = trogly_mcp.refresh_account()
+    assert first["refreshed"] is True
+    assert first["battles"]["imported"] == 1
+    assert trogly_mcp.refresh_account()["battles"]["already_imported"] == 1
+
+
+def test_refresh_account_survives_a_journal_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("TROGLY_HOME", str(tmp_path))
+    import trogly_mcp
+
+    write_state(tmp_path, STATE)
+    monkeypatch.setattr(trogly_mcp.trogly_state, "refresh_account", lambda agent: {"refreshed": True})
+
+    def broken(self):
+        raise RuntimeError("journal broke")
+
+    monkeypatch.setattr(Ledger, "import_journal", broken)
+    result = trogly_mcp.refresh_account()
+    assert result["refreshed"] is True
+    assert result["history"]["imported"] is True
+    assert result["battles"] == {"error": "journal broke"}

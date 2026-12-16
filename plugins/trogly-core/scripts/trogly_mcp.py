@@ -42,12 +42,17 @@ def refresh_account() -> dict[str, Any]:
 
     Use when there is no account data yet, when data is older than about 30 minutes, or when the player says they
     changed something in game. RAID must be open and logged in on this PC. Each refresh is also recorded in the
-    account history used by account_diff.
+    account history used by account_diff. It also loads any battles recorded since the last import into the battle
+    journal (the "battles" key; same result as import_battles).
     """
 
     def refresh() -> dict[str, Any]:
         result = trogly_state.refresh_account(trogly_state.configured_agent_path())
         result["history"] = with_ledger(lambda ledger: ledger.import_snapshot(AccountState.load()))
+        try:
+            result["battles"] = with_ledger(lambda ledger: ledger.import_journal())
+        except Exception as error:  # a journal problem must not fail the account refresh
+            result["battles"] = {"error": str(error)}
         return result
 
     return _answer(refresh)
