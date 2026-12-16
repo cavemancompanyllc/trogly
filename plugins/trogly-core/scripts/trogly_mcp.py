@@ -21,6 +21,7 @@ except ImportError:
     )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trogly_journal  # noqa: E402
 import trogly_state  # noqa: E402
 from trogly_db import Ledger, with_ledger  # noqa: E402
 from trogly_state import AccountState, TroglyError  # noqa: E402
@@ -228,6 +229,78 @@ def notes(action: str = "list", kind: str = "session", topic: str = "", body: st
     """
     return _answer(lambda: with_ledger(lambda ledger: ledger.notes(
         action, kind=kind, topic=topic, body=body, next_steps=next_steps, limit=limit)))
+
+
+@mcp.tool()
+def import_battles() -> dict[str, Any]:
+    """Load the battles Trogly recorded since the last import into the battle journal (fast; safe to repeat).
+
+    Run this before answering questions about recent fights. Returns how many battles were imported, how many were
+    already known, files that could not be read (malformed) or are not complete yet (incomplete), and how many old
+    stage-battle action rows were trimmed (boss fights are never trimmed).
+    """
+    return _answer(lambda: with_ledger(lambda ledger: ledger.import_journal()))
+
+
+@mcp.tool()
+def find_battles(
+    encounter: str = "", champion: str = "", result: str = "", since: str = "", limit: int = 20
+) -> dict[str, Any]:
+    """List recorded battles, newest first, each with its id for battle_stats and battle_actions.
+
+    encounter: stage:<stage id>, hydra:<normal|hard|brutal|nightmare>, chimera:<difficulty>, clan_boss:<difficulty>,
+    arena:..., or general:<label>; a bare kind such as "hydra" finds every difficulty. Clan Boss fights are stored
+    as general:clan_boss (the game's boss id does not give the difficulty), and a bare "clan_boss" finds them. champion: a champion's name
+    (part of it), account id, or the game's type id; finds battles it took part in, enemies included. result: win,
+    loss, finished (boss fights, scored by damage), or abandoned. since: a date YYYY-MM-DD or a full time. Run import_battles first
+    for the latest fights.
+    """
+    return _answer(lambda: with_ledger(lambda ledger: ledger.find_battles(
+        encounter or None, champion or None, result or None, since or None, limit)))
+
+
+@mcp.tool()
+def battle_stats(battle_id: int) -> dict[str, Any]:
+    """One battle in full except the action log: the battle row (encounter, result, turns, rounds, time) and every
+    hero sorted by team and slot with damage dealt, damage taken, healing, deaths, turns taken, and the turn each
+    died. A Hydra head that died and grew back appears twice (joined_turn says when the new one arrived). Totals match
+    the game's result screen. Team 1 is the player's team. Use battle_actions for individual hits.
+    """
+    return _answer(lambda: with_ledger(lambda ledger: ledger.battle_stats(battle_id)))
+
+
+@mcp.tool()
+def battle_actions(battle_id: int, round: int | None = None, hero: int | None = None, limit: int = 500) -> dict[str, Any]:
+    """The hit-by-hit log of one battle, in order: every skill used, hit, heal, effect tick, and death.
+
+    round: only that round (omit for all). hero: only lines where this battle hero id (from battle_stats; 0 is a real
+    id) is the actor, the target, or the owner of the effect (omit for all). limit: at most 5000 rows; "truncated" says more exist.
+    Stage-battle actions older than the keep period are trimmed, so an old stage battle may have none.
+    """
+    return _answer(lambda: with_ledger(lambda ledger: ledger.battle_actions(battle_id, round, hero, limit)))
+
+
+@mcp.tool()
+def record_battle(
+    encounter: str, result: str = "", notes: str = "", started_at: str = "", duration_seconds: float = 0,
+    rounds: int = 0, opponent: str = "",
+) -> dict[str, Any]:
+    """Record a battle by hand, for a fight the Agent did not journal (such as one the player describes).
+
+    encounter: stage:<stage id>, arena:classic|tag|live, clan_boss:<difficulty>, hydra:<difficulty>,
+    chimera:<difficulty>, siege:attack|defense, or general:<label>. result: win, loss, finished, or abandoned (may
+    be empty). notes and opponent: free text. started_at: YYYY-MM-DD or a full time (default now). Manual battles
+    have no hero or action rows.
+    """
+    return _answer(lambda: with_ledger(lambda ledger: ledger.record_battle(
+        encounter, result or None, notes, started_at, duration_seconds or None, rounds or None, opponent)))
+
+
+@mcp.tool()
+def set_journal(enabled: bool) -> dict[str, Any]:
+    """Turn battle recording on or off. When off, the Agent stops writing new battle files (already recorded battles
+    stay). Saved in data/config.json as journal_enabled; on by default."""
+    return _answer(lambda: trogly_journal.set_journal_enabled(enabled))
 
 
 if __name__ == "__main__":

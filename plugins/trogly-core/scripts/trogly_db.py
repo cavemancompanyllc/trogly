@@ -162,6 +162,77 @@ MIGRATIONS = [
     );
     CREATE INDEX battle_heroes_champion ON battle_heroes (champion_id);
     """,
+    # Battle journal (#681). Both battle tables were empty, so they are recreated. Heroes are keyed by the game's
+    # hero id because a new Hydra head reuses the dead head's slot.
+    """
+    BEGIN;
+    ALTER TABLE snapshot_champions ADD COLUMN type_id INTEGER;
+    DROP TABLE battle_heroes;
+    DROP TABLE battles;
+    CREATE TABLE battles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        encounter TEXT NOT NULL,
+        stage_id INTEGER,
+        kind_id INTEGER,
+        difficulty TEXT,
+        result TEXT CHECK (result IN ('win', 'loss', 'finished', 'abandoned')),
+        duration_seconds REAL,
+        ended_turn INTEGER,
+        rounds INTEGER,
+        give_up INTEGER,
+        complete INTEGER,
+        opponent_json TEXT,
+        snapshot_id INTEGER REFERENCES snapshots(id) ON DELETE SET NULL,
+        source TEXT NOT NULL CHECK (source IN ('journal', 'manual')),
+        action_log_path TEXT UNIQUE
+    );
+    CREATE INDEX battles_encounter ON battles (encounter, started_at);
+    CREATE TABLE battle_heroes (
+        battle_id INTEGER NOT NULL REFERENCES battles(id) ON DELETE CASCADE,
+        hero_id INTEGER NOT NULL,
+        type_id INTEGER,
+        name TEXT,
+        team INTEGER NOT NULL,
+        slot INTEGER,
+        joined_turn INTEGER NOT NULL DEFAULT 0,
+        champion_id TEXT,
+        artifact_ids_json TEXT,
+        battle_stats_json TEXT,
+        max_hp REAL,
+        hp_end REAL,
+        deaths INTEGER NOT NULL DEFAULT 0,
+        died_turn INTEGER,
+        damage_dealt REAL,
+        damage_taken REAL,
+        healing REAL,
+        turns_taken INTEGER,
+        PRIMARY KEY (battle_id, hero_id)
+    );
+    CREATE INDEX battle_heroes_champion ON battle_heroes (champion_id);
+    CREATE TABLE battle_actions (
+        battle_id INTEGER NOT NULL REFERENCES battles(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        round INTEGER,
+        turn INTEGER,
+        line TEXT NOT NULL CHECK (line IN ('action', 'skill', 'dead')),
+        hero INTEGER,
+        producer INTEGER,
+        target INTEGER,
+        skill INTEGER,
+        effect INTEGER,
+        kind INTEGER,
+        status,
+        damage REAL,
+        heal REAL,
+        damage_taken REAL,
+        extra_json TEXT,
+        PRIMARY KEY (battle_id, seq)
+    );
+    PRAGMA user_version = 3;
+    COMMIT;
+    """,
 ]
 
 
@@ -229,7 +300,8 @@ class Ledger:
             snapshot_id = cursor.lastrowid
             self.connection.executemany(
                 "INSERT INTO snapshot_champions (snapshot_id, champion_id, name, rarity, stars, level, awakening_level,"
-                " empower_level, gear_ids_json, mastery_count, stats_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " empower_level, gear_ids_json, mastery_count, stats_json, type_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         snapshot_id,
@@ -243,6 +315,7 @@ class Ledger:
                         json.dumps(sorted((champion.get("equipped_artifact_ids") or {}).values())),
                         len(champion.get("masteries") or []),
                         json.dumps((champion.get("calculated_stats") or {}).get("total")),
+                        champion.get("type_id"),
                     )
                     for champion in state.champions
                 ],
@@ -552,6 +625,38 @@ class Ledger:
             "pieces": pieces,
             "fully_equipped": all(p["status"] == "equipped" for p in pieces),
         }
+
+    # Battle journal (see trogly_journal.py)
+
+    def import_journal(self) -> dict[str, Any]:
+        import trogly_journal
+
+        return trogly_journal.import_journal(self.connection, self.home)
+
+    def find_battles(self, encounter: str | None = None, champion: str | None = None, result: str | None = None,
+                     since: str | None = None, limit: int = 20) -> dict[str, Any]:
+        import trogly_journal
+
+        return trogly_journal.find_battles(self.connection, encounter, champion, result, since, limit)
+
+    def battle_stats(self, battle_id: int) -> dict[str, Any]:
+        import trogly_journal
+
+        return trogly_journal.battle_stats(self.connection, battle_id)
+
+    def battle_actions(self, battle_id: int, round_number: int | None = None, hero: int | None = None,
+                       limit: int = 500) -> dict[str, Any]:
+        import trogly_journal
+
+        return trogly_journal.battle_actions(self.connection, battle_id, round_number, hero, limit)
+
+    def record_battle(self, encounter: str, result: str | None = None, notes: str = "", started_at: str = "",
+                      duration_seconds: float | None = None, rounds: int | None = None,
+                      opponent: str = "") -> dict[str, Any]:
+        import trogly_journal
+
+        return trogly_journal.manual_battle(
+            self.connection, encounter, result, notes, started_at, duration_seconds, rounds, opponent)
 
     # Notes
 

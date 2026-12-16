@@ -56,7 +56,7 @@ def test_version_1_database_upgrades_and_keeps_its_loadouts(tmp_path):
         old.commit()
     state = write_state(tmp_path, STATE)
     with Ledger(tmp_path) as upgraded:
-        assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert upgraded.connection.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
         loadout = upgraded.loadouts("list", state)["loadouts"][0]
         assert (loadout["name"], loadout["encounter"], loadout["status"]) == ("Clan Boss", None, "saved")
         tables = {row[0] for row in upgraded.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
