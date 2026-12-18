@@ -33,8 +33,8 @@ summary it returns.
 ## Rules
 
 - **Say what the numbers are.** They're simulated, from the game's code and the account's calculated stats. Mention
-  the `assumed` list when it matters (for example, masteries aren't simulated, so Warmaster or Giant Slayer teams do
-  more than shown), and any champion whose coverage is under 85%.
+  the `assumed` list when it matters (for example, with a knowledge file that predates the game's damage settings,
+  Warmaster and Giant Slayer read too high until `refresh_knowledge` runs), and any champion whose coverage is under 85%.
 - **Don't add game rules from memory.** If a result looks wrong, say so and point at `not_simulated`, rather than
   correcting it with remembered mechanics.
 - **Boss stats need a recent knowledge file.** If the tool says the knowledge file has no boss stats, run

@@ -342,15 +342,297 @@ def with_warmaster(knowledge):
     return state
 
 
-def test_a_mastery_hits_once_per_skill_and_the_boss_caps_it(knowledge):
+def test_a_mastery_hits_once_per_skill_and_the_boss_caps_it(knowledge, monkeypatch):
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
     state = with_warmaster(knowledge)
+    state["champions"][0]["calculated_stats"]["precise"]["critical_chance"] = 0.0
     team = [{"champion": "Poisoner", "priority": ["A1"], "never": ["A2", "A3"]}]
     result = battle_sim.simulate_clan_boss(knowledge, state, team, "Nightmare", "Void", runs=1, boss_turn_limit=6)
     turns = [entry for entry in result["timeline"] if entry["who"] == "Poisoner" and entry["skill"] == "A1 Jab"]
     assert turns
     for entry in turns:
-        assert [event for event in entry["events"] if event.startswith("Warmaster")] == ["Warmaster Demon Lord 75000"]
+        # The boss caps the base value; its DEF still absorbs its share of the capped hit.
+        capped = round(75_000 * rules.defence_factor(BOSS_STATS["defence"]))
+        assert [event for event in entry["events"] if event.startswith("Warmaster")] == [f"Warmaster Demon Lord {capped}"]
     assert not any("Warmaster" in item for item in result["not_simulated"].get("Poisoner", []))
+
+
+def plain_hit(knowledge, monkeypatch, changes, multiplier="1*ATK", statuses=()):
+    """One hit on a boss with 1,500 DEF and these passive damage changes: no crit, no roll, neutral affinity."""
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    _, battle, hero, boss, context = one_battle(knowledge, STATUS_TYPES)
+    hero.stats["critical_chance"] = 0.0
+    boss.passives = list(changes)
+    boss.statuses += [battle_sim.Status(name, 2, hero, False) for name in statuses]
+    battle.deal_damage({**HIT, "multiplier": multiplier}, context, boss, [])
+    return hero.damage_dealt
+
+
+def change(kind, multiplier, phase=None, condition="ownerIsRelatedEffectTarget"):
+    relation = {"effect_id": None, "kinds": [], "phases": [phase]} if phase else None
+    return {**effect(kind, "Owner", multiplier, condition=condition), "passive": True, "relation": relation}
+
+
+AFTER_DEFENCE = rules.defence_factor(BOSS_STATS["defence"])
+BASE_CAP = ("ChangeDamageMultiplier", "-(DMG_MUL-1000)", "BeforeDamageCalculated", "DMG_MUL>=1000")
+
+
+def test_a_change_to_the_base_value_comes_before_def(knowledge, monkeypatch):
+    assert plain_hit(knowledge, monkeypatch, []) == pytest.approx(3000 * AFTER_DEFENCE)
+    assert plain_hit(knowledge, monkeypatch, [change(*BASE_CAP)]) == pytest.approx(1000 * AFTER_DEFENCE)
+
+
+def test_a_change_to_the_calculated_damage_comes_after_def(knowledge, monkeypatch):
+    cap = change("ChangeCalculatedDamage", "-(CALCULATED_DMG-1000)", "AfterDamageCalculated", "CALCULATED_DMG>=1000")
+    assert plain_hit(knowledge, monkeypatch, [cap]) == pytest.approx(1000)
+
+
+def test_final_damage_changes_run_after_the_other_calculated_ones(knowledge, monkeypatch):
+    final = change("ChangeCalculatedDamage", "100", "AfterFinalDamageCalculated")
+    doubled = change("ChangeCalculatedDamage", "CALCULATED_DMG", "AfterDamageCalculated")
+    assert plain_hit(knowledge, monkeypatch, [final, doubled]) == pytest.approx(2 * 3000 * AFTER_DEFENCE + 100)
+
+
+def test_without_a_phase_the_kind_decides_when_a_damage_change_runs(knowledge, monkeypatch):
+    base = change("ChangeDamageMultiplier", "-(DMG_MUL-1000)")
+    assert plain_hit(knowledge, monkeypatch, [base]) == pytest.approx(1000 * AFTER_DEFENCE)
+    calculated = change("ChangeCalculatedDamage", "-(CALCULATED_DMG-1000)")
+    assert plain_hit(knowledge, monkeypatch, [calculated]) == pytest.approx(1000)
+
+
+def test_the_base_value_is_capped_before_weaken_and_strengthen(knowledge, monkeypatch):
+    weakened = plain_hit(knowledge, monkeypatch, [change(*BASE_CAP)], statuses=["IncreaseDamageTaken25"])
+    assert weakened == pytest.approx(1000 * 1.3 * AFTER_DEFENCE)
+    # 1,100 is over the cap only before Strengthen takes its 15%.
+    strengthened = plain_hit(knowledge, monkeypatch, [change(*BASE_CAP)], "1100", statuses=["ReduceDamageTaken15"])
+    assert strengthened == pytest.approx(1000 * 0.85 * AFTER_DEFENCE)
+
+
+FIXED = {"hit_type": "normal", "is_fixed": True, "does_not_count_as_hit": True}
+DISADVANTAGE = {"hero": "Magic", "boss": "Force"}
+NEUTRAL = {"hero": "Magic", "boss": "Magic"}
+
+
+def flagged_battle(knowledge, monkeypatch, crit_chance=1.0, affinity=None, roll=1.07):
+    """One battle where an ordinary hit crits (unless told otherwise), loses damage to affinity, and rolls 107%."""
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: roll)
+    sim, battle, hero, boss, context = one_battle(knowledge, STATUS_TYPES)
+    sim.constants["glancing_hit_chance"] = 0.0
+    hero.stats.update(critical_chance=crit_chance, critical_damage=0.5)
+    affinity = affinity or DISADVANTAGE
+    hero.affinity, boss.affinity = affinity["hero"], affinity["boss"]
+    return sim, battle, hero, boss, context
+
+
+def flagged_hit(knowledge, monkeypatch, params, ignore_defence=0.0, changes=(), statuses=(), book_bonus=0.0, **options):
+    """The damage of one 3,000 hit with these damage_params on a boss with these passive damage changes and statuses."""
+    _, battle, hero, boss, context = flagged_battle(knowledge, monkeypatch, **options)
+    hero.stats["ignore_defence"] = ignore_defence
+    hero.skills[0].damage_bonus = book_bonus
+    boss.passives = list(changes)
+    boss.statuses += [battle_sim.Status(name, 2, hero, False) for name in statuses]
+    battle.deal_damage({**HIT, "damage_params": params}, context, boss, [])
+    return hero.damage_dealt
+
+
+def affinity_loss(knowledge):
+    return 1 + battle_sim.Simulator(knowledge, STATE).constants["element_disadvantage_coef"]
+
+
+# Each thing that scales a hit between the base value and the calculated damage, alone: the options and the share.
+ORDINARY = {"crit_chance": 0.0, "affinity": NEUTRAL, "roll": 1.0}
+FACTORS = {
+    "crit": ({"crit_chance": 1.0}, 1.5),
+    "affinity": ({"affinity": DISADVANTAGE}, 0.8),
+    "book bonus": ({"book_bonus": 0.2}, 1.2),
+    "roll": ({"roll": 1.07}, 1.07),
+    "Freeze": ({"statuses": ["Freeze"]}, 0.75),
+    "Weaken": ({"statuses": ["IncreaseDamageTaken25"]}, 1.3),
+    "Strengthen": ({"statuses": ["ReduceDamageTaken15"]}, 0.85),
+    "nothing": ({}, 1.0),
+}
+
+
+@pytest.mark.parametrize("name", FACTORS)
+def test_a_base_value_cap_comes_before_everything_that_scales_the_hit(knowledge, monkeypatch, name):
+    options, share = FACTORS[name]
+    capped = flagged_hit(knowledge, monkeypatch, None, changes=[change(*BASE_CAP)], **{**ORDINARY, **options})
+    assert capped == pytest.approx(1000 * share * AFTER_DEFENCE)
+
+
+@pytest.mark.parametrize("name", FACTORS)
+def test_a_calculated_cap_comes_after_everything_that_scales_the_hit(knowledge, monkeypatch, name):
+    options, share = FACTORS[name]
+    assert 3000 * share * AFTER_DEFENCE > 1000
+    cap = change("ChangeCalculatedDamage", "-(CALCULATED_DMG-1000)", "AfterDamageCalculated", "CALCULATED_DMG>=1000")
+    assert flagged_hit(knowledge, monkeypatch, None, changes=[cap], **{**ORDINARY, **options}) == pytest.approx(1000)
+
+
+@pytest.mark.parametrize("name", FACTORS)
+def test_a_final_change_comes_after_everything_that_scales_the_hit(knowledge, monkeypatch, name):
+    options, share = FACTORS[name]
+    final = change("ChangeCalculatedDamage", "100", "AfterFinalDamageCalculated")
+    damage = flagged_hit(knowledge, monkeypatch, None, changes=[final], **{**ORDINARY, **options})
+    assert damage == pytest.approx(3000 * share * AFTER_DEFENCE + 100)
+
+
+@pytest.mark.parametrize("name", ["book bonus", "Freeze", "Weaken", "Strengthen"])
+def test_a_fixed_hit_keeps_the_factors_that_arent_the_hits_own(knowledge, monkeypatch, name):
+    options, share = FACTORS[name]
+    assert flagged_hit(knowledge, monkeypatch, {"is_fixed": True}, **options) == pytest.approx(3000 * share * AFTER_DEFENCE)
+
+
+def test_a_fixed_hit_follows_its_own_def_modifier_and_the_attackers_ignore_def(knowledge, monkeypatch):
+    damage = flagged_hit(knowledge, monkeypatch, {"is_fixed": True, "defence_modifier": -0.3}, ignore_defence=0.2)
+    assert damage == pytest.approx(3000 * rules.defence_factor(BOSS_STATS["defence"], 0.0, -0.5))
+
+
+def test_passive_damage_changes_apply_to_a_fixed_hit(knowledge, monkeypatch):
+    base = flagged_hit(knowledge, monkeypatch, {"is_fixed": True}, changes=[change(*BASE_CAP)])
+    assert base == pytest.approx(1000 * AFTER_DEFENCE)
+    cap = change("ChangeCalculatedDamage", "-(CALCULATED_DMG-1000)", "AfterDamageCalculated", "CALCULATED_DMG>=1000")
+    assert flagged_hit(knowledge, monkeypatch, {"is_fixed": True}, changes=[cap]) == pytest.approx(1000)
+
+
+def test_a_fixed_hit_stays_normal_and_neutral_whatever_else_is_set(knowledge, monkeypatch):
+    params = {"is_fixed": True, "hit_type": "critical", "element_relation": -1, "increase_critical_hit_chance": 1.0}
+    _, battle, hero, boss, context = flagged_battle(knowledge, monkeypatch, affinity=NEUTRAL)
+    battle.deal_damage({**HIT, "damage_params": params}, context, boss, [])
+    assert hero.damage_dealt == pytest.approx(3000 * AFTER_DEFENCE)
+    assert context.last_hit == "normal"
+
+
+def test_an_ordinary_hit_crits_rolls_and_loses_damage_to_affinity(knowledge, monkeypatch):
+    expected = 3000 * 1.5 * 1.07 * affinity_loss(knowledge) * AFTER_DEFENCE
+    assert flagged_hit(knowledge, monkeypatch, None) == pytest.approx(expected)
+
+
+def test_a_fixed_hit_never_crits(knowledge, monkeypatch):
+    options = {"affinity": NEUTRAL, "roll": 1.0}
+    assert flagged_hit(knowledge, monkeypatch, {"is_fixed": True}, **options) == pytest.approx(3000 * AFTER_DEFENCE)
+
+
+def test_a_fixed_hit_skips_the_damage_roll(knowledge, monkeypatch):
+    options = {"affinity": NEUTRAL, "crit_chance": 0.0}
+    assert flagged_hit(knowledge, monkeypatch, {"is_fixed": True}, **options) == pytest.approx(3000 * AFTER_DEFENCE)
+
+
+def test_a_fixed_hit_ignores_affinity(knowledge, monkeypatch):
+    options = {"roll": 1.0, "crit_chance": 0.0}
+    assert flagged_hit(knowledge, monkeypatch, {"is_fixed": True}, **options) == pytest.approx(3000 * AFTER_DEFENCE)
+
+
+def test_def_still_absorbs_its_share_of_a_fixed_hit(knowledge, monkeypatch):
+    assert AFTER_DEFENCE < 0.9
+    assert flagged_hit(knowledge, monkeypatch, FIXED) == pytest.approx(3000 * AFTER_DEFENCE)
+
+
+def test_a_hit_type_of_its_own_replaces_the_rolled_one_and_nothing_else(knowledge, monkeypatch):
+    rest = 1.07 * affinity_loss(knowledge) * AFTER_DEFENCE
+    assert flagged_hit(knowledge, monkeypatch, {"hit_type": "normal"}) == pytest.approx(3000 * rest)
+    critical = flagged_hit(knowledge, monkeypatch, {"hit_type": "critical"}, crit_chance=0.0)
+    assert critical == pytest.approx(3000 * 1.5 * rest)
+
+
+def test_an_affinity_relation_of_its_own_replaces_the_real_one(knowledge, monkeypatch):
+    options = {"crit_chance": 0.0, "roll": 1.0}
+    assert flagged_hit(knowledge, monkeypatch, {"element_relation": 0}, **options) == pytest.approx(3000 * AFTER_DEFENCE)
+    disadvantaged = flagged_hit(knowledge, monkeypatch, {"element_relation": -1}, affinity=NEUTRAL, **options)
+    assert disadvantaged == pytest.approx(3000 * affinity_loss(knowledge) * AFTER_DEFENCE)
+
+
+def test_a_hit_that_ignores_def_adds_to_the_attackers_own_ignore_def(knowledge, monkeypatch):
+    options = {"crit_chance": 0.0, "roll": 1.0, "affinity": NEUTRAL}
+    defence = BOSS_STATS["defence"]
+    part = flagged_hit(knowledge, monkeypatch, {"defence_modifier": -0.3}, ignore_defence=0.2, **options)
+    assert part == pytest.approx(3000 * rules.defence_factor(defence, 0.0, -0.5))
+    # All of the DEF is the most a hit can ignore.
+    whole = flagged_hit(knowledge, monkeypatch, {"defence_modifier": -1}, ignore_defence=0.2, **options)
+    assert whole == pytest.approx(3000)
+
+
+def test_a_hit_cannot_raise_def_to_take_back_ignore_def(knowledge, monkeypatch):
+    raised = flagged_hit(knowledge, monkeypatch, {"defence_modifier": 0.2}, ignore_defence=0.1, **ORDINARY)
+    assert raised == pytest.approx(3000 * rules.defence_factor(BOSS_STATS["defence"], 0.0, -0.1))
+
+
+def test_ignore_def_counts_only_against_the_other_team(knowledge, monkeypatch):
+    _, battle, hero, ally, context = flagged_battle(knowledge, monkeypatch, **ORDINARY)
+    hero.stats["ignore_defence"] = 0.2
+    ally.side, ally.is_boss = hero.side, False
+    battle.deal_damage(HIT, context, ally, [])
+    assert ally.max_hp - ally.hp == pytest.approx(3000 * AFTER_DEFENCE)
+    # The hit's own modifier still counts.
+    ally.hp = ally.max_hp
+    battle.deal_damage({**HIT, "damage_params": {"defence_modifier": -0.3}}, context, ally, [])
+    assert ally.max_hp - ally.hp == pytest.approx(3000 * rules.defence_factor(BOSS_STATS["defence"], 0.0, -0.3))
+
+
+def test_extra_crit_chance_counts_for_that_hit_only(knowledge, monkeypatch):
+    options = {"crit_chance": 0.5, "roll": 1.0, "affinity": NEUTRAL}
+    crit = flagged_hit(knowledge, monkeypatch, {"increase_critical_hit_chance": 0.5}, **options)
+    assert crit == pytest.approx(3000 * 1.5 * AFTER_DEFENCE)
+    _, battle, hero, boss, context = flagged_battle(knowledge, monkeypatch, **options)
+    battle.deal_damage({**HIT, "count": 40, "damage_params": {"increase_critical_hit_chance": 0.5}}, context, boss, [])
+    assert battle.hits == {"critical": 40}
+    battle.hits.clear()
+    battle.deal_damage({**HIT, "count": 40}, context, boss, [])
+    assert battle.hits.get("normal")
+
+
+@pytest.mark.parametrize("params", [{"is_fixed": True}, {"does_not_count_as_hit": True}])
+def test_fixed_damage_and_damage_that_isnt_a_hit_stay_out_of_the_hit_statistics(knowledge, monkeypatch, params):
+    _, battle, _, boss, context = flagged_battle(knowledge, monkeypatch)
+    battle.deal_damage({**HIT, "damage_params": params}, context, boss, [])
+    assert battle.hits == {}
+    battle.deal_damage(HIT, context, boss, [])
+    assert battle.hits == {"critical": 1}
+
+
+def test_a_fixed_hit_does_not_set_off_passives_that_need_a_crit(knowledge, monkeypatch):
+    on_crit = {**effect("ApplyBuff", "Owner", statuses=[("IncreaseAttack25", 1)], condition="isCritical"), "passive": True,
+               "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterDamageDealt"]}}
+    _, battle, hero, boss, context = flagged_battle(knowledge, monkeypatch)
+    hero.passives.append(on_crit)
+    battle.deal_damage({**HIT, "damage_params": FIXED}, context, boss, [])
+    assert not hero.has("IncreaseAttack")
+    battle.deal_damage(HIT, context, boss, [])
+    assert hero.has("IncreaseAttack")
+
+
+@pytest.mark.parametrize("params, share", [
+    ({"is_fixed": True}, AFTER_DEFENCE),
+    ({"is_fixed": True, "hit_type": "critical", "element_relation": -1}, AFTER_DEFENCE),
+    ({"element_relation": 0, "hit_type": "critical"}, 1.5 * AFTER_DEFENCE),
+    ({"element_relation": 0, "defence_modifier": -1}, 1.0),
+])
+def test_the_bosses_damage_estimate_follows_the_hits_own_settings(knowledge, monkeypatch, params, share):
+    _, battle, hero, boss, _ = flagged_battle(knowledge, monkeypatch)
+    hero.skills[0].effects = [{**HIT, "damage_params": params}]
+    assert battle.potential_damage(hero, hero.skills[0], boss) == pytest.approx(3000 * share)
+
+
+def test_the_bosses_damage_estimate_counts_the_attackers_ignore_def(knowledge, monkeypatch):
+    _, battle, hero, boss, _ = flagged_battle(knowledge, monkeypatch, **ORDINARY)
+    hero.stats["ignore_defence"] = 0.2
+    hero.skills[0].effects = [{**HIT, "damage_params": {"defence_modifier": -0.3}}]
+    expected = 3000 * rules.defence_factor(BOSS_STATS["defence"], 0.0, -0.5)
+    assert battle.potential_damage(hero, hero.skills[0], boss) == pytest.approx(expected)
+
+
+def test_a_file_without_damage_settings_says_to_refresh(knowledge):
+    old = simulate(knowledge, runs=1)
+    assert old["hit_types"]
+    assert any("damage settings" in note and "refresh_knowledge" in note for note in old["assumed"])
+    knowledge.raw["skills"]["31"]["effects"][0]["damage_params"] = {"defence_modifier": -0.3}
+    assert not any("damage settings" in note for note in simulate(knowledge, runs=1)["assumed"])
+
+
+def test_damage_over_time_runs_its_changes_in_one_pass_and_ignores_def(knowledge):
+    _, battle, hero, boss, _ = one_battle(knowledge)
+    boss.passives = [change("ChangeCalculatedDamage", "100", "AfterDamageCalculated"),
+                     change("ChangeDamageMultiplier", "-0.5*DMG_MUL", "BeforeDamageCalculated")]
+    assert battle.receive_fixed(boss, hero, 1000, "ContinuousDamage5p", False) == pytest.approx((1000 + 100) * 0.5)
 
 
 def test_a_once_per_turn_mastery_hits_once_however_many_hits_set_it_off(knowledge):

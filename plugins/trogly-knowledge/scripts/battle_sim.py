@@ -120,9 +120,13 @@ AOE_TARGETS = {"AllEnemies", "AllHeroes"}
 # 2 to 4 on "Attacks N times at random".
 EACH_ENEMY_ONCE_COUNT = 6
 DAMAGE_TAKEN_KINDS = {"IncreaseDamageTaken", "ReduceDamageTaken"}
-# Passive damage changes: ChangeDamageMultiplier weighs the hit before it lands, ChangeCalculatedDamage the calculated
-# damage (CALCULATED_DMG); both add their formula to the damage.
-DAMAGE_CHANGE_KINDS = {"ChangeDamageMultiplier", "ChangeCalculatedDamage"}
+# Passive damage changes, with the phase to assume when the knowledge file names none. ChangeDamageMultiplier changes the
+# hit's base value (DMG_MUL) before anything multiplies it, ChangeCalculatedDamage the calculated damage
+# (CALCULATED_DMG); both add their formula to it.
+DAMAGE_CHANGE_KINDS = {"ChangeDamageMultiplier": "BeforeDamageCalculated", "ChangeCalculatedDamage": "AfterDamageCalculated"}
+# In the order a hit goes through them. AfterFinalDamageCalculated comes last because its passives ask whether the damage
+# about to land (DEALT_DMG) is lethal, which only holds once every other change is in.
+DAMAGE_PHASES = ("BeforeDamageCalculated", "AfterDamageCalculated", "AfterFinalDamageCalculated")
 # Damage taken changes a status's name implies, used only when the knowledge file lacks the status's own effect type.
 FALLBACK_DAMAGE_TAKEN = {"IncreaseDamageTaken": 1, "ReduceDamageTaken": -1}
 ENEMY_SKILL_TARGETS = {"AliveEnemies", "AllEnemies", "AliveEnemiesIncludeInvisible"}
@@ -727,8 +731,8 @@ class Battle:
         return score
 
     def potential_damage(self, actor: Fighter, skill: Skill, target: Fighter) -> float:
-        """PotentialDamage (0x182E59330): the skill's damage effects summed, here as normal hits with no roll and no
-        passives (the game's evaluator isn't decoded further)."""
+        """PotentialDamage (0x182E59330): the skill's damage effects summed, here with no roll and no passives, and as
+        normal hits unless the effect sets its own hit type (the game's evaluator isn't decoded further)."""
         context = SkillContext(actor=actor, skill=skill, chosen=target)
         total = 0.0
         for effect in skill.effects:
@@ -740,11 +744,12 @@ class Battle:
                 base = None
             if base is None:
                 continue
-            relation = rules.element_relation(actor.affinity, target.affinity)
+            params = effect.get("damage_params") or {}
+            relation, hit = hit_settings(params, actor, target)
             amount = base * rules.damage_multipliers(
-                relation, rules.NORMAL, actor.stat("critical_damage"), skill.damage_bonus, 0.0,
+                relation, hit or rules.NORMAL, actor.stat("critical_damage"), skill.damage_bonus, 0.0,
                 rules.stat_damage_modifier({}, {}, self.sim.area, actor.boss, target.boss), self.sim.constants)
-            amount *= rules.defence_factor(target.stat("defence"), 0.0, -actor.stats.get("ignore_defence", 0.0))
+            amount *= rules.defence_factor(target.stat("defence"), 0.0, defence_modifier(params, actor, target))
             total += amount * max(int(effect.get("count") or 1), 1)
         return total
 
@@ -757,22 +762,32 @@ class Battle:
         if base is None:
             return
         context.relation_targets.append(target)
+        params = effect.get("damage_params") or {}
+        fixed = bool(params.get("is_fixed"))
         for _ in range(hits):
             if not target.alive or target.hp <= 0:
                 break
-            relation = rules.element_relation(actor.affinity, target.affinity)
-            hit = rules.hit_type(relation, actor.stat("critical_chance"), self.rng, self.sim.constants)
+            relation, hit = hit_settings(params, actor, target)
+            if hit is None:
+                crit_chance = actor.stat("critical_chance") + (params.get("increase_critical_hit_chance") or 0.0)
+                hit = rules.hit_type(relation, crit_chance, self.rng, self.sim.constants)
             context.last_hit = hit
-            if actor.side == "team":
+            if actor.side == "team" and not fixed and not params.get("does_not_count_as_hit"):
                 self.hits[hit] = self.hits.get(hit, 0) + 1
-            amount = base * self.status_multiplier(actor, target, effect, context) * rules.damage_multipliers(
+            # Passive changes to the base value come before Weaken and Strengthen: in recorded fights Warmaster's capped
+            # hits are exactly 1.25x as large under Weaken 25%, which a cap applied after it would have hidden.
+            scales = "TRG_HP" in (effect.get("multiplier") or "") or "TRG_B_HP" in (effect.get("multiplier") or "")
+            amount = self.passive_damage(actor, target, base, effect, scales_by_hp=scales, kind=effect["kind"],
+                                         phase="BeforeDamageCalculated")
+            amount *= self.status_multiplier(actor, target, effect, context) * rules.damage_multipliers(
                 relation, hit, actor.stat("critical_damage"), context.skill.damage_bonus, 0.0,
                 rules.stat_damage_modifier({}, {}, self.sim.area, actor.boss, target.boss), self.sim.constants)
-            amount *= rules.defence_factor(target.stat("defence"), 0.0, -actor.stats.get("ignore_defence", 0.0))
+            amount *= rules.defence_factor(target.stat("defence"), 0.0, defence_modifier(params, actor, target))
             amount *= self.status_reduction(target, effect.get("target") in AOE_TARGETS, "Damage")
-            amount *= rules.damage_roll(self.rng)
-            scales = "TRG_HP" in (effect.get("multiplier") or "") or "TRG_B_HP" in (effect.get("multiplier") or "")
-            amount = self.passive_damage(actor, target, amount, effect, scales_by_hp=scales, kind=effect["kind"])
+            if not fixed:
+                amount *= rules.damage_roll(self.rng)
+            for phase in DAMAGE_PHASES[1:]:
+                amount = self.passive_damage(actor, target, amount, effect, scales_by_hp=scales, kind=effect["kind"], phase=phase)
             dealt = self.receive(target, actor, amount)
             if actor.lifesteal and dealt > 0:
                 self.heal(actor, dealt * actor.lifesteal)
@@ -831,15 +846,20 @@ class Battle:
         return factor
 
     def passive_damage(self, actor: Fighter, target: Fighter, amount: float, effect: dict[str, Any] | None,
-                       scales_by_hp: bool, related_status: str | None = None, kind: str = "Damage") -> float:
+                       scales_by_hp: bool, related_status: str | None = None, kind: str = "Damage",
+                       phase: str | None = None) -> float:
         """Passive damage changes (DAMAGE_CHANGE_KINDS): the dealer's on damage it deals (conditions that name
         isOwnerProduceRelatedEffect), then the target's on damage it takes (the rest). A passive whose relation lists
-        effect kinds changes only those: a hit is Damage, Poison ContinuousDamage, HP Burn AoEContinuousDamage."""
+        effect kinds changes only those: a hit is Damage, Poison ContinuousDamage, HP Burn AoEContinuousDamage.
+        `phase` runs only the changes of that phase (DAMAGE_PHASES) on the hit's value at that point; without it every
+        change runs in one pass, for damage over time, which has nothing between the phases."""
         for owner, outgoing in ((actor, True), (target, False)):
             if owner is None:
                 continue
             for passive in owner.passives:
                 if passive["kind"] not in DAMAGE_CHANGE_KINDS or not passive.get("multiplier"):
+                    continue
+                if phase is not None and damage_phase(passive) != phase:
                     continue
                 kinds = (passive.get("relation") or {}).get("kinds") or []
                 if kinds and kind not in kinds:
@@ -1012,6 +1032,12 @@ class Battle:
         return False
 
 
+def damage_phase(passive: dict[str, Any]) -> str:
+    """The phase a passive damage change runs in: the one its relation names, or its kind's when the knowledge file has none."""
+    named = (passive.get("relation") or {}).get("phases") or []
+    return next((phase for phase in DAMAGE_PHASES if phase in named), DAMAGE_CHANGE_KINDS[passive["kind"]])
+
+
 def stamina_change(text: str | None, current: int, full: int) -> int | None:
     if not text:
         return None
@@ -1021,6 +1047,29 @@ def stamina_change(text: str | None, current: int, full: int) -> int | None:
         if match:
             return mul(basis, to_raw(float(match.group(1) or match.group(2) or 1)))
     return None
+
+
+def hit_settings(params: dict[str, Any], actor: Fighter, target: Fighter) -> tuple[int, str | None]:
+    """DamageCalculator.SetHitModifiers: the affinity relation and hit type an effect's damage_params give its hits; the
+    hit type is None when it has to be rolled. Fixed damage is always a neutral, normal hit. Otherwise a relation or hit
+    type of the effect's own replaces the real one, each without changing the other."""
+    if params.get("is_fixed"):
+        return 0, rules.NORMAL
+    relation = params.get("element_relation")
+    if relation is None:
+        relation = rules.element_relation(actor.affinity, target.affinity)
+    return relation, params.get("hit_type")
+
+
+def defence_modifier(params: dict[str, Any], actor: Fighter, target: Fighter) -> float:
+    """DamageContext's constructor, for a Damage effect: the effect's own change to the target's DEF, then less the
+    attacker's IGNORE DEF when the target is on the other team (BattleHero.IsEnemyTo). The setter keeps each of the two
+    results between -1 (all DEF ignored) and 0, so an effect can't raise DEF and take back part of the IGNORE DEF."""
+    def clamp(value: float) -> float:
+        return min(max(value, -1.0), 0.0)
+
+    own = clamp(params.get("defence_modifier") or 0.0)
+    return clamp(own - actor.stats.get("ignore_defence", 0.0)) if actor.side != target.side else own
 
 
 def removal_count(effect: dict[str, Any], skill: Skill, present: int) -> int:
@@ -1674,4 +1723,15 @@ def assumptions(sim: Simulator) -> list[str]:
     if sim.assumed_constants:
         notes.append("This knowledge file predates the export of the game's hit and affinity constants; defaults are used "
                      f"for {', '.join(sim.assumed_constants)}. Run refresh_knowledge to use the game's values.")
+    if not has_damage_params(sim.knowledge):
+        notes.append("This knowledge file predates the export of damage settings. Fixed hits such as Warmaster and Giant "
+                     "Slayer are treated as ordinary ones, which can crit (they read high). Skills that ignore DEF, always "
+                     "crit or add crit chance lose that (they read low). Run refresh_knowledge to use the game's settings.")
     return notes
+
+
+def has_damage_params(knowledge: Any) -> bool:
+    """Whether the knowledge file carries damage_params. The export leaves them out of ordinary hits, so one effect that
+    has them shows the Agent could read them."""
+    return any(effect.get("damage_params") for skill in (knowledge.raw.get("skills") or {}).values()
+               for effect in skill.get("effects") or [])

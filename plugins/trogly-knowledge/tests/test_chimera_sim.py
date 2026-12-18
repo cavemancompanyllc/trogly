@@ -81,6 +81,12 @@ def test_without_forms_the_chimera_stays_ultimate_and_says_so(tmp_path):
     assert chimera_sim.ChimeraSimulator(knowledge, STATE).turn_limit() == (chimera_sim.ASSUMED_TURN_LIMIT, True)
 
 
+def test_a_file_without_damage_settings_says_to_refresh(tmp_path):
+    knowledge = load(tmp_path, with_forms=False)
+    result = chimera_sim.simulate_chimera(knowledge, STATE, team("Tank"), "Easy", runs=1, turn_limit=3)
+    assert any("damage settings" in note and "refresh_knowledge" in note for note in result["assumed"])
+
+
 def test_damage_grows_with_the_buffs_the_skill_removed(tmp_path):
     knowledge = load(tmp_path, with_forms=False)
     sim = chimera_sim.ChimeraSimulator(knowledge, STATE)

@@ -21,7 +21,7 @@ stats, use `get_champion`.
    the champion's ACC), and missing pieces (Decrease DEF, Weaken, Decrease ATK, poison, survivability).
 3. **What to try next**: up to three concrete changes (a swap from the player's roster, a skill order, an ACC or SPD
    target), each with the reason.
-4. **Limits**: champions with coverage under 85% and the `assumed` items that could change the ranking (masteries
-   aren't simulated, so Warmaster and Giant Slayer users are undervalued).
+4. **Limits**: champions with coverage under 85% and the `assumed` items that could change the ranking (for
+   example, with a knowledge file that predates the game's damage settings, Warmaster and Giant Slayer read too high).
 
 Keep it under 400 words, plain English, no tables unless they help.

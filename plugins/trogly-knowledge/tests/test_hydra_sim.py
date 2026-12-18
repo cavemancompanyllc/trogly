@@ -100,6 +100,11 @@ def test_the_turn_limit_comes_from_the_knowledge_file_when_it_has_one(knowledge)
     assert not any("turn limit assumed" in note for note in result["assumed"])
 
 
+def test_a_file_without_damage_settings_says_to_refresh(knowledge):
+    result = hydra_sim.simulate_hydra(knowledge, STATE, team("Tank"), runs=1, turn_limit=3)
+    assert any("damage settings" in note and "refresh_knowledge" in note for note in result["assumed"])
+
+
 def with_necks(knowledge, grow_self):
     knowledge.raw["skills"]["2604"] = skill("Shed Head [P]", targets=None, effects=[{
         **effect("Transformation", "Owner", condition="TRG_CUR_HP==0&&ownerIsRelatedEffectTarget"), "passive": True,
