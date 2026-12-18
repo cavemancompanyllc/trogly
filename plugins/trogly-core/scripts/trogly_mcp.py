@@ -269,8 +269,11 @@ def battle_stats(battle_id: int) -> dict[str, Any]:
     """One battle in full except the action log: the battle row (encounter, result, turns, rounds, time) and every
     hero sorted by team and slot with damage dealt, damage taken, healing, deaths, turns taken, and the turn each
     died. A Hydra head that died and grew back appears twice (joined_turn says when the new one arrived). Totals match
-    the game's result screen. The battle row's player_team (1 or 2) is the player's side; older rows without one were
-    team 1. Use battle_actions for individual hits.
+    the game's result screen. healing counts the hero's heals on any ally, overheal included (Head of Mischief gets
+    credit for the buffs it spreads). hp_restored = hp_end - (max_hp - damage_taken), floored at 0, null when unknown:
+    HP got back from heals, revives, or a Hydra head's Life Barrier running out; exact for Hydra heads, a lower bound
+    for a champion whose max HP was destroyed or who was devoured. The battle row's player_team (1 or 2) is the
+    player's side; older rows without one were team 1. Use battle_actions for individual hits.
     """
     return _answer(lambda: with_ledger(lambda ledger: ledger.battle_stats(battle_id)))
 

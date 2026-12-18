@@ -514,8 +514,23 @@ def battle_stats(connection: sqlite3.Connection, battle_id: int) -> dict[str, An
         hero = dict(row)
         hero["artifact_ids"] = json.loads(hero.pop("artifact_ids_json")) if hero["artifact_ids_json"] else None
         hero["battle_stats"] = json.loads(hero.pop("battle_stats_json")) if hero["battle_stats_json"] else None
+        hero["hp_restored"] = _hp_restored(hero)
         heroes.append(hero)
     return {"battle": battle, "heroes": heroes}
+
+
+def _hp_restored(hero: dict[str, Any]) -> float | int | None:
+    """HP the hero got back during the fight: hp_end - (max_hp - damage_taken), floored at 0; None when unknown.
+
+    max_hp is the starting value and damage_taken is gross, so a hero healed back (heals, heal over time, revives, a
+    Hydra head's Life Barrier running out) ends higher than max_hp - damage_taken. Exact for Hydra heads. A lower
+    bound for a champion whose max HP was destroyed or who was devoured (it dies with no damage line).
+    """
+    values = (hero.get("hp_end"), hero.get("max_hp"), hero.get("damage_taken"))
+    if any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in values):
+        return None
+    hp_end, max_hp, taken = values
+    return max(0, hp_end - (max_hp - taken))
 
 
 def battle_actions(connection: sqlite3.Connection, battle_id: int, round_number: int | None, hero: int | None,
