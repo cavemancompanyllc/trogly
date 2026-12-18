@@ -126,6 +126,9 @@ def test_a_decapitated_head_becomes_a_neck_that_regrows_a_head(knowledge):
     battle.apply_effect(hero.skills[0].effects[0], context, [hero], [decay, torment], [])
     neck = battle.fighters[-1]
     assert neck.name == "Head of Decay neck" and neck.alive
+    assert decay.counts_as_boss and neck.counts_as_boss  # the neck counts as a boss exactly when its head does
+    decay.counts_as_boss = False
+    assert not sim.neck_fighter(decay, sim.variants[7]).counts_as_boss
     assert neck.max_hp == pytest.approx(decay.max_hp * 0.5)
     neck_context = battle_sim.SkillContext(neck, neck.skills[0], neck)
     battle.apply_effect(neck.skills[0].effects[0], neck_context, [neck], [hero], notes := [])
@@ -392,3 +395,82 @@ def test_mischief_sends_single_target_attacks_to_another_head(knowledge):
     aoe = battle_sim.Skill("A2", "Sweep", 99, 3, 0, "AliveEnemies", [effect("Damage", "AllEnemies", "1*ATK")])
     torment.statuses.clear()
     assert battle.pick_target(hero, aoe, [hero], [decay, torment]) is torment
+
+
+def test_hydra_counts_the_hydra_area_bonus(knowledge):
+    knowledge.raw["area_bonuses"] = {"Hydra": {"Speed": [{"value": 2 * n, "absolute": True} for n in range(1, 11)]}}
+    state = {**STATE, "area_bonuses": {"Hydra": {"Speed": 10}, "AllianceBoss": {"Speed": 1}}}
+    sim = hydra_sim.HydraSimulator(knowledge, state)
+    assert sim.team_fighters(team("Poisoner"), max_size=6)[0].stats["speed"] == pytest.approx(200 + 20)
+
+
+def test_heads_from_an_older_knowledge_file_say_their_own_stat_changes_are_missing(knowledge):
+    sim = hydra_sim.HydraSimulator(knowledge, STATE)
+    sim.head_fighters(sim.hydra_stage("Hard", None)["stage"])
+    assert any("predates them" in item for item in sim.missing["Head of Decay"])
+    stage = sim.hydra_stage("Hard", None)["stage"]
+    for enemy in stage["enemies"]:
+        enemy["slot_bonus"] = None
+    sim = hydra_sim.HydraSimulator(knowledge, STATE)
+    sim.head_fighters(stage)
+    assert "Head of Decay" not in sim.missing or not any("predates them" in i for i in sim.missing["Head of Decay"])
+
+
+# Warmaster's two branches, the non-boss one made 25x larger so the branch that ran shows in the damage.
+WARMASTER_BOTH = skill("Warmaster", targets=None, effects=[
+    {**effect("Damage", "RelationTarget", "1*TRG_HP", chance=1.0, condition="!targetIsBoss&&isOwnerProduceRelatedEffect"),
+     "id": 5001611, "passive": True, "unique": True,
+     "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterDamageDealt"]}},
+    {**effect("Damage", "RelationTarget", "0.04*TRG_HP", chance=1.0, condition="targetIsBoss&&isOwnerProduceRelatedEffect"),
+     "id": 5001612, "passive": True, "unique": True,
+     "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterDamageDealt"]}},
+])
+
+
+def test_heads_count_as_the_boss_when_the_stage_flags_no_slot(knowledge):
+    knowledge.raw["skills"]["500161"] = WARMASTER_BOTH
+    state = json.loads(json.dumps(STATE))
+    state["champions"][0]["masteries"] = ["500161"]
+    sim = hydra_sim.HydraSimulator(knowledge, state)
+    heads = sim.head_fighters(sim.hydra_stage("Normal", None)["stage"])
+    assert all(head.boss and not head.is_boss for head in heads)  # a boss to skills, yet its HP still runs out
+
+    def warmaster_hit(as_boss):
+        hero, decay, torment = sim.fresh_copy(sim.team_fighters(team("Poisoner"), max_size=6) + heads)
+        decay.counts_as_boss = as_boss
+        battle = hydra_sim.HydraBattle(sim, [hero, decay, torment], 1, record=False, focus=["Head of Decay"])
+        battle.turn_owner = hero
+        notes = []
+        battle.apply_effect(hero.skills[0].effects[0], battle_sim.SkillContext(hero, hero.skills[0], decay), [hero],
+                            [decay, torment], notes)
+        return [int(note.rsplit(" ", 1)[1]) for note in notes if note.startswith("Warmaster")]
+
+    boss_hit, plain_hit = warmaster_hit(True), warmaster_hit(False)
+    assert len(boss_hit) == 1 and boss_hit[0] < 0.04 * 60_000 * 2  # the 4% branch (crit and roll aside)
+    assert len(plain_hit) == 1 and plain_hit[0] > 0.04 * 60_000 * 5  # same seed: only the boss flag changed
+
+
+def test_a_flagged_boss_slot_leaves_the_other_heads_as_plain_enemies(knowledge):
+    stage = hydra_sim.HydraSimulator(knowledge, STATE).hydra_stage("Normal", None)["stage"]
+    stage["enemies"] = [dict(stage["enemies"][0], is_boss=True), dict(stage["enemies"][1])]
+    heads = hydra_sim.HydraSimulator(knowledge, STATE).head_fighters(stage)
+    assert [head.boss for head in heads] == [True, False]
+
+
+def test_heads_on_a_stage_without_a_boss_are_plain_enemies(knowledge):
+    stage = hydra_sim.HydraSimulator(knowledge, STATE).hydra_stage("Normal", None)["stage"]
+    stage["has_boss"] = False
+    heads = hydra_sim.HydraSimulator(knowledge, STATE).head_fighters(stage)
+    assert [head.counts_as_boss for head in heads] == [False, False]
+
+
+def test_relation_names_see_a_head_as_a_boss(knowledge):
+    sim = hydra_sim.HydraSimulator(knowledge, STATE)
+    heads = sim.head_fighters(sim.hydra_stage("Normal", None)["stage"])
+    hero, decay, torment = sim.fresh_copy(sim.team_fighters(team("Poisoner")) + heads)
+    battle = hydra_sim.HydraBattle(sim, [hero, decay, torment], 1, record=False, focus=[])
+    assert decay.counts_as_boss and not decay.is_boss
+    assert battle_sim.Resolver(battle, hero, decay, None).value("relationTargetIsBoss") == 1.0
+    assert battle_sim.Resolver(battle, hero, hero, None).value("relationTargetIsBoss") == 0.0
+    assert battle_sim.Resolver(battle, hero, hero, None, related_producer=decay).value("relationProducerIsBoss") == 1.0
+    assert battle_sim.Resolver(battle, hero, hero, None, related_producer=hero).value("relationProducerIsBoss") == 0.0

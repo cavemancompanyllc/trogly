@@ -35,6 +35,8 @@ TIMELINE_LIMIT = 400
 HEAL_THRESHOLD = 0.8
 STAT_KEYS = ("health", "attack", "defence", "speed", "resistance", "accuracy", "critical_chance", "critical_damage",
              "critical_heal", "ignore_defence")
+# The stats a percent bonus takes as a share of the base stat (HP to ACC); the rest are fractions a percent adds to.
+BASE_SCALED_STATS = STAT_KEYS[:6]
 FORMULA_STATS = {"ATK": "attack", "DEF": "defence", "HP": "health", "SPD": "speed", "ACC": "accuracy", "RES": "resistance"}
 
 # Stat buffs and debuffs: (stat, sign). The share is the number in the status name. A percent of the champion's battle
@@ -206,6 +208,14 @@ class Fighter:
     level: int = 0
     # A Hydra head at 0 HP stays up until the hit's own passives have run (Tide of Hope, Shed Head read CUR_HP==0).
     dies_after_hit: bool = False
+    # A boss to skill conditions (targetIsBoss) that still loses HP and dies: a Hydra head. is_boss is the Clan Boss
+    # and Chimera kind, whose HP never runs out. Stats that add damage to bosses are not simulated yet.
+    counts_as_boss: bool = False
+
+    @property
+    def boss(self) -> bool:
+        """Whether skill conditions treat this fighter as a boss."""
+        return self.is_boss or self.counts_as_boss
 
     @property
     def max_hp(self) -> float:
@@ -733,7 +743,7 @@ class Battle:
             relation = rules.element_relation(actor.affinity, target.affinity)
             amount = base * rules.damage_multipliers(
                 relation, rules.NORMAL, actor.stat("critical_damage"), skill.damage_bonus, 0.0,
-                rules.stat_damage_modifier({}, {}, self.sim.area, actor.is_boss, target.is_boss), self.sim.constants)
+                rules.stat_damage_modifier({}, {}, self.sim.area, actor.boss, target.boss), self.sim.constants)
             amount *= rules.defence_factor(target.stat("defence"), 0.0, -actor.stats.get("ignore_defence", 0.0))
             total += amount * max(int(effect.get("count") or 1), 1)
         return total
@@ -757,7 +767,7 @@ class Battle:
                 self.hits[hit] = self.hits.get(hit, 0) + 1
             amount = base * self.status_multiplier(actor, target, effect, context) * rules.damage_multipliers(
                 relation, hit, actor.stat("critical_damage"), context.skill.damage_bonus, 0.0,
-                rules.stat_damage_modifier({}, {}, self.sim.area, actor.is_boss, target.is_boss), self.sim.constants)
+                rules.stat_damage_modifier({}, {}, self.sim.area, actor.boss, target.boss), self.sim.constants)
             amount *= rules.defence_factor(target.stat("defence"), 0.0, -actor.stats.get("ignore_defence", 0.0))
             amount *= self.status_reduction(target, effect.get("target") in AOE_TARGETS, "Damage")
             amount *= rules.damage_roll(self.rng)
@@ -1110,7 +1120,7 @@ class Resolver:
             "relatedStatusEffectTypeId": lambda: float(status_code(self.related_status)) if self.related_status else 0.0,
             "aliveEnemiesCount": lambda: sum(1 for f in self.battle.fighters if f.side != owner.side and f.alive),
             "deadAlliesCount": lambda: sum(1 for f in self.battle.fighters if f.side == owner.side and not f.alive),
-            "targetIsBoss": lambda: float(target is not None and target.is_boss),
+            "targetIsBoss": lambda: float(target is not None and target.boss),
             "CALCULATED_DMG": lambda: self.damage if self.damage is not None else 0.0,
             "DEALT_DMG": lambda: self.dealt(),
             "BUFF_COUNT": lambda: float(owner.count_of(True)),
@@ -1122,7 +1132,7 @@ class Resolver:
             "producerIsRelatedEffectTarget": lambda: float(not self.owner_produces),
             "relatedEffectIsAoe": lambda: float((self.related_effect or {}).get("target") in AOE_TARGETS),
             "relationDamageIsNotHit": lambda: float(self.related_status is not None),
-            "relationProducerIsBoss": lambda: float(self.related_producer is not None and self.related_producer.is_boss),
+            "relationProducerIsBoss": lambda: float(self.related_producer is not None and self.related_producer.boss),
             "RelationProducerBuffCount": lambda: self.call("RelationProducerBuffCount", []),
             # The simulator plays no ally attacks (TeamAttack) and no counterattacks, so no hit comes from either.
             "effectThatCausedRelationSkillKindId": lambda: 0.0,
@@ -1156,7 +1166,7 @@ class Resolver:
             if name == "relationTargetIsAlly":
                 return float(target.side == owner.side)
             if name == "relationTargetIsBoss":
-                return float(target.is_boss)
+                return float(target.boss)
             if name == "REL_TRG_HP":
                 return target.max_hp
             if name == "REL_TRG_CUR_HP":
@@ -1327,6 +1337,7 @@ class Simulator:
             members.append((slot, entry, self.roster_champion(str(entry.get("champion") or ""))))
         leader_type = self.knowledge.types.get(members[0][2]["type_id"]) or {}
         auras = [a for a in leader_type.get("leader_skills") or [] if aura_applies(a, self.area)]
+        area_bonuses = self.area_bonuses()
         fighters = []
         for slot, entry, champion in members:
             champion_type = self.knowledge.types.get(champion["type_id"]) or {}
@@ -1340,6 +1351,8 @@ class Simulator:
                 if key is None or not aura_reaches(aura, champion_type):
                     continue
                 total[key] = total.get(key, 0) + (aura["amount"] if aura.get("absolute") else base.get(key, 0) * aura["amount"])
+            for key, bonus in area_bonuses.items():
+                total[key] = total.get(key, 0) + area_bonus_amount(key, bonus, base)
             for key in STAT_KEYS:
                 total.setdefault(key, 0.0)
             skills = self.skills_for(champion_type, champion.get("skill_levels") or {}, champion["name"])
@@ -1356,6 +1369,28 @@ class Simulator:
             self.flag_unmodelled(fighter, champion, champion_type)
             fighters.append(fighter)
         return fighters
+
+    def area_bonuses(self) -> dict[str, dict[str, Any]]:
+        """The account's area bonuses (observatory) for this fight's area: stat -> {value, absolute}. The account data
+        holds the level per stat and location, the knowledge file the value per level (its area_bonuses table)."""
+        levels = (self.roster.get("area_bonuses") or {}).get(self.area) or {}
+        levels = {stat: int(level) for stat, level in levels.items() if level}
+        if not levels:
+            return {}
+        table = (self.knowledge.raw.get("area_bonuses") or {}).get(self.area)
+        if table is None:
+            self.missing.setdefault("Area bonus", set()).add(
+                f"{self.area} area bonus ({', '.join(sorted(levels))}): this knowledge file predates area bonus values; "
+                "run refresh_knowledge")
+            return {}
+        bonuses = {}
+        for stat, level in levels.items():
+            key, values = aura_stat(stat), table.get(stat) or []
+            if key is None or level > len(values):
+                self.missing.setdefault("Area bonus", set()).add(f"{self.area} {stat} area bonus level {level}")
+                continue
+            bonuses[key] = values[level - 1]
+        return bonuses
 
     def roster_champion(self, reference: str) -> dict[str, Any]:
         key = reference.strip().lower()
@@ -1503,7 +1538,18 @@ class Simulator:
 
 def aura_stat(stat: str | None) -> str | None:
     return {"Health": "health", "Attack": "attack", "Defence": "defence", "Speed": "speed", "Resistance": "resistance",
-            "Accuracy": "accuracy", "CriticalChance": "critical_chance", "CriticalDamage": "critical_damage"}.get(stat or "")
+            "Accuracy": "accuracy", "CriticalChance": "critical_chance", "CriticalDamage": "critical_damage",
+            "IgnoreDefence": "ignore_defence"}.get(stat or "")
+
+
+def area_bonus_amount(key: str, bonus: dict[str, Any], base: dict[str, Any]) -> float:
+    """An area bonus as stat points: absolute values add as they are; a percent value is a share of the base stat for
+    HP, ATK, DEF, SPD, RES and ACC, and adds as it is for the fractional stats (C.RATE, C.DMG, ignore DEF), the same
+    rule as the champion's other stat bonuses (Great Hall, blessings)."""
+    value = float(bonus.get("value") or 0)
+    if bonus.get("absolute") or key not in BASE_SCALED_STATS:
+        return value
+    return float(base.get(key, 0)) * value
 
 
 def aura_reaches(aura: dict[str, Any], champion_type: dict[str, Any]) -> bool:

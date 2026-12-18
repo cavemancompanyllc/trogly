@@ -117,6 +117,7 @@ class HydraSimulator(Simulator):
         neck = Fighter(name, "enemy", head.slot, head.type_id, head.affinity, head.rarity, dict(stats), stats,
                        self.skills_for(kit, {}, name), self.passives_for(kit), level=head.level, dies_after_hit=True)
         neck.immune = set(head.immune)
+        neck.counts_as_boss = head.counts_as_boss  # assumed: the neck is the same slot's hero
         neck.cooldowns = {s.label: s.start_cooldown for s in neck.skills}
         neck.hp = neck.max_hp
         return neck
@@ -143,6 +144,9 @@ class HydraSimulator(Simulator):
 
     def head_fighters(self, stage: dict[str, Any]) -> list[Fighter]:
         heads = []
+        # The stage has a boss but flags no slot as it: every head counts as the boss to skills (recorded Hydra fights
+        # only ever run Warmaster's targetIsBoss branch on heads).
+        all_bosses = bool(stage.get("has_boss")) and not any(enemy.get("is_boss") for enemy in stage["enemies"])
         for slot, enemy in enumerate(stage["enemies"], start=1):
             head_type = self.knowledge.types.get(enemy["type_id"]) or {}
             stats = dict(enemy.get("stats") or {})
@@ -160,11 +164,16 @@ class HydraSimulator(Simulator):
             fighter = Fighter(name, "enemy", slot, enemy["type_id"], head_type.get("affinity"),
                               rarity_number(head_type.get("rarity")), dict(stats), dict(stats), skills, passives,
                               level=int(enemy.get("level") or 0), dies_after_hit=True)
+            fighter.counts_as_boss = all_bosses or bool(enemy.get("is_boss"))
             fighter.immune = self.immunities(head_type)
             # Feast is used only on a champion whose Hunger counter is at 0 (HydraBattle.choose_skill), never by order.
             fighter.never = {s.label for s in skills if "Devour" in s.kinds()}
             heads.append(fighter)
         self.head_templates = heads
+        if not any("slot_bonus" in enemy for enemy in stage["enemies"]):
+            for head in heads:
+                self.miss_named(head.name, "its own HP, ATK, DEF, SPD, RES and ACC changes (this knowledge file "
+                                           "predates them, so every head has the stage's base stats; run refresh_knowledge)")
         if not self.variants:
             for head in heads:
                 self.miss_named(head.name, "neck and regrowth (this knowledge file predates hero variants; run "

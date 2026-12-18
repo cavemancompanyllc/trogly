@@ -542,3 +542,59 @@ def test_the_clever_brain_prefers_a_kill_then_low_hp_and_debuffs_and_skips_a_was
     a.statuses.append(battle_sim.Status("Unkillable", 1, a, True))
     assert battle.clever_score(a, skill, a) == pytest.approx(10 + 150 + 75 - 250)
     assert battle.clever_target(a, skill, [a, b]) is b
+
+
+# Area bonuses (observatory): the account holds the level, the knowledge file the value per level.
+
+AREA_TABLE = {"Speed": [{"value": 2, "absolute": True}, {"value": 4, "absolute": True}],
+              "Health": [{"value": 0.02, "absolute": False}, {"value": 0.04, "absolute": False}],
+              "CriticalDamage": [{"value": 0.03, "absolute": False}, {"value": 0.06, "absolute": False}],
+              "IgnoreDefence": [{"value": 0.02, "absolute": False}]}
+
+
+def with_area_bonuses(tmp_path, table=True):
+    data = json.loads(json.dumps(KNOWLEDGE))
+    if table:
+        data["area_bonuses"] = {"AllianceBoss": AREA_TABLE, "Hydra": AREA_TABLE, "DoomTower": AREA_TABLE}
+    (tmp_path / "data" / "knowledge").mkdir(parents=True)
+    (tmp_path / "data" / "knowledge" / "knowledge.json").write_text(json.dumps(data), encoding="utf-8")
+    state = json.loads(json.dumps(STATE))
+    # A base C.DMG of 50% (total 100%), so a percent that wrongly scaled from the base would show.
+    state["champions"][0]["calculated_stats"]["base"]["critical_damage"] = 0.5
+    state["area_bonuses"] = {"AllianceBoss": {"Speed": 2, "Health": 1, "CriticalDamage": 2, "IgnoreDefence": 1},
+                             "DoomTower": {"Speed": 1}}
+    return Knowledge.load(tmp_path), state
+
+
+def test_the_area_bonus_for_the_fights_area_adds_to_the_champions_stats(tmp_path):
+    knowledge, state = with_area_bonuses(tmp_path)
+    poisoner = battle_sim.Simulator(knowledge, state).team_fighters([{"champion": "Poisoner"}])[0]
+    assert poisoner.stats["speed"] == pytest.approx(200 + 4)  # level 2: +4 SPD, flat
+    assert poisoner.stats["health"] == pytest.approx(40000 + 15000 * 0.02)  # level 1: 2% of base HP
+    assert poisoner.stats["critical_damage"] == pytest.approx(1.0 + 0.06)  # a fraction stat adds as it is
+    assert poisoner.stats["ignore_defence"] == pytest.approx(0.02)
+
+
+def test_another_areas_bonus_does_not_count(tmp_path):
+    knowledge, state = with_area_bonuses(tmp_path)
+    sim = battle_sim.Simulator(knowledge, state)
+    sim.area = "Hydra"  # the account has Clan Boss and Doom Tower levels, both with values, but no Hydra levels
+    assert sim.team_fighters([{"champion": "Poisoner"}])[0].stats["speed"] == pytest.approx(200)
+    assert "Area bonus" not in sim.missing
+
+
+def test_a_level_beyond_the_table_is_reported_not_guessed(tmp_path):
+    knowledge, state = with_area_bonuses(tmp_path)
+    state["area_bonuses"]["AllianceBoss"]["Speed"] = 3  # the table has two levels
+    sim = battle_sim.Simulator(knowledge, state)
+    poisoner = sim.team_fighters([{"champion": "Poisoner"}])[0]
+    assert poisoner.stats["speed"] == pytest.approx(200)
+    assert poisoner.stats["health"] == pytest.approx(40000 + 15000 * 0.02)  # the other stats still count
+    assert sim.missing["Area bonus"] == {"AllianceBoss Speed area bonus level 3"}
+
+
+def test_an_area_bonus_without_its_values_is_reported_not_guessed(tmp_path):
+    knowledge, state = with_area_bonuses(tmp_path, table=False)
+    sim = battle_sim.Simulator(knowledge, state)
+    assert sim.team_fighters([{"champion": "Poisoner"}])[0].stats["speed"] == pytest.approx(200)
+    assert any("predates area bonus values" in item for item in sim.missing["Area bonus"])
