@@ -74,7 +74,15 @@ KIND_GROUPS = {
     "BlockDebuff_KindId": ("BlockDebuff",), "StoneSkin_KindId": ("SimpleStoneSkin", "ReflectiveStoneSkin"),
     # The statuses whose own effect is a StatusChangeDamageMultiplier (Wrath's Vengeance is BloodRage).
     "StatusChangeDamageMultiplier_KindId": ("BloodRage", "MinotaurIncreaseDamage"),
+    "FireMark_KindId": ("FireMark",),
 }
+# The phase of a status's own damage that goes off when its holder uses a skill (Fire Mark: 25% of the holder's MAX HP
+# to itself, 5% to its allies, after any skill but A1).
+STATUS_SKILL_DAMAGE_PHASE = "AfterSkillUsed"
+STATUS_DAMAGE_TARGETS = {"OwnerAllies"}
+# Effect kinds that roll their own chance: a blessing's cooldown starts only once that roll passes (SkillContext.went_off).
+ROLLED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "IncreaseStamina", "ReduceStamina", "ExtraTurn", "DestroyStats",
+                "PassiveReflectDamage", "DetonateContinuousDamage"}
 
 # The shared Clever brain's damage-skill rules (Brains..cctor 0x182E1ADE0): score added when the target has the status.
 CLEVER_TARGET_HAS = {
@@ -352,6 +360,10 @@ class Fighter:
     counters: dict[str, float] = field(default_factory=dict)
     # Stat points DestroyStats has taken from this fighter so far, by stat; already off `stats`.
     destroyed: dict[str, float] = field(default_factory=dict)
+    # The awakening level (ownersDoubleAscendLevel): Brimstone's chance to place Fire Mark grows with it.
+    awakening: int = 0
+    # Turns left before a blessing skill with a cooldown can go off again, by skill id.
+    passive_cooldowns: dict[int, int] = field(default_factory=dict)
 
     @property
     def boss(self) -> bool:
@@ -474,6 +486,8 @@ class Battle:
         if actor.turns_taken > 1:
             for label in actor.cooldowns:
                 actor.cooldowns[label] = max(actor.cooldowns[label] - 1, 0)
+            for skill_id in actor.passive_cooldowns:
+                actor.passive_cooldowns[skill_id] = max(actor.passive_cooldowns[skill_id] - 1, 0)
         entry: dict[str, Any] = {"tick": self.ticks, "who": actor.name, "turn": actor.turns_taken} if self.record else {}
         notes: list[str] = []
         self.turn_owner = actor
@@ -591,7 +605,45 @@ class Battle:
                 continue
             self.apply_effect(effect, context, allies, enemies, notes)
         if actor.alive:
+            self.status_damage_after_skill(actor, skill, notes)
+        if actor.alive:
             self.fire(actor, SKILL_PHASES, notes, kinds=skill.kinds(), other=chosen, trigger=context)
+
+    def status_damage_after_skill(self, actor: Fighter, skill: Skill, notes: list[str]) -> None:
+        """Statuses on the actor whose own effect deals fixed damage when their holder uses a skill (phase
+        STATUS_SKILL_DAMAGE_PHASE): Fire Mark deals (0.2*(ownerId==targetId)+0.05)*TRG_HP to its holder and the holder's
+        allies after any skill but A1 (skillIsDefault). The damage is credited to the status's placer and goes through
+        the target's damage changes for the status's own kind (the Demon Lord caps FireMark at 250,000). Recorded Clan
+        Boss fights: one 250,000 line, credited to Brimstone's owner, on each A2 and A3 of the boss under Fire Mark, also
+        while that owner was dead (credit after death is kept). It isn't a hit (receive_not_a_hit). Once the holder
+        dies, its remaining statuses do nothing more."""
+        for status in list(actor.statuses):
+            if not actor.alive:
+                return
+            own = (self.sim.status_types.get(status.name) or {}).get("effect") or {}
+            phases = (own.get("relation") or {}).get("phases") or []
+            if STATUS_SKILL_DAMAGE_PHASE not in phases or not own.get("damage_params") or not own.get("multiplier"):
+                continue
+            if own.get("target") not in STATUS_DAMAGE_TARGETS:
+                self.sim.miss(actor, f"{status.name}: damage on {own.get('target')}")
+                continue
+            context = SkillContext(actor=actor, skill=skill, chosen=None)
+            for target in [f for f in self.fighters if f.side == actor.side and f.alive]:
+                resolver = Resolver(self, actor, target, context)
+                try:
+                    if own.get("condition") and not formula.run(own["condition"], resolver):
+                        continue
+                    amount = formula.run(own["multiplier"], resolver)
+                except (formula.Unsupported, formula.FormulaError) as error:
+                    self.sim.miss(actor, f"{status.name}: formula uses {getattr(error, 'name', None) or 'unreadable text'}")
+                    break
+                producer = status.producer
+                if producer is not None:
+                    amount = self.passive_damage(producer, target, amount, None, scales_by_hp="TRG_HP" in own["multiplier"],
+                                                 related_status=status.name, kind=own["kind"])
+                dealt = self.receive_not_a_hit(target, producer, amount)
+                notes.append(f"{status.name} {round(dealt)} on {target.name}")
+            self.settle_deaths()
 
     # Passives
 
@@ -608,7 +660,11 @@ class Battle:
             return
         if trigger is not None and trigger.passive:
             return
+        went_off: dict[int, int] = {}
         for passive in owner.passives:
+            cooldown = passive.get("blessing_cooldown")
+            if cooldown and owner.passive_cooldowns.get(passive["blessing_skill_id"], 0) > 0:
+                continue
             if passive["kind"] not in TRIGGERED_KINDS and passive["kind"] not in self.encounter_kinds:
                 continue
             if bystander and not asks_if_ally(passive.get("condition")):
@@ -638,6 +694,15 @@ class Battle:
             allies = [f for f in self.fighters if f.side == owner.side]
             enemies = [f for f in self.fighters if f.side != owner.side]
             self.apply_effect(passive, context, allies, enemies, notes)
+            # An effect with no condition and no tie to an effect of its own goes off on anything of its phase (a hit
+            # on its owner included), so it is no sign the blessing went off and doesn't start the cooldown.
+            if cooldown and context.went_off and (passive.get("condition") or relation.get("effect_id") is not None):
+                went_off[passive["blessing_skill_id"]] = int(cooldown)
+        # A blessing skill's cooldown starts once one of its effects goes off: past its condition and its chance roll,
+        # even if the target then resists the debuff (recorded Clan Boss fights: Brimstone's failed rolls left it ready
+        # for the next hit; a roll that passed started the cooldown, Fire Mark placed or not). It is set after every
+        # effect this trigger sets off has run, so effects of one skill on the same trigger all get their chance.
+        owner.passive_cooldowns.update(went_off)
 
     def pick_target(self, actor: Fighter, skill: Skill, allies: list[Fighter], enemies: list[Fighter]) -> Fighter | None:
         alive_enemies = [e for e in enemies if e.alive]
@@ -703,10 +768,13 @@ class Battle:
         self.count_use(actor, effect)
         chance = effect.get("chance")
         chance = None if chance is None else min(chance + context.skill.chance_bonus, 1.0)
+        if kind not in ROLLED_KINDS:
+            context.went_off = True  # past its condition; the kinds that roll their chance mark it after the roll
         if kind == "Damage":
             context.relation_targets = []
             if chance is not None and self.rng.random() >= chance:
                 return
+            context.went_off = True
             if "canUniqueApplyForTargetCurrentTurn" in (effect.get("condition") or ""):
                 self.unique_applied.update((actor.name, effect.get("id"), t.name) for t in targets)
             for target in targets:
@@ -751,6 +819,7 @@ class Battle:
                     continue
                 if chance is not None and self.rng.random() >= chance:
                     continue
+                context.went_off = True
                 if kind == "ReduceStamina" and self.resisted(actor, target, "Turn Meter reduction"):
                     continue
                 amount = stamina_change(effect.get("multiplier"), target.stamina, self.sim.to_turn)
@@ -760,6 +829,7 @@ class Battle:
                 target.stamina = target.stamina + amount if kind == "IncreaseStamina" else max(target.stamina - amount, 0)
         elif kind == "ExtraTurn":
             if chance is None or self.rng.random() < chance:
+                context.went_off = True
                 if actor not in self.extra_turns:
                     self.extra_turns.insert(0, actor)
                 notes.append("extra turn")
@@ -801,6 +871,7 @@ class Battle:
         for target in targets:
             if chance is not None and self.rng.random() >= chance:
                 continue
+            context.went_off = True
             amount = self.value(effect, context, target)
             if amount is None:
                 return
@@ -875,6 +946,7 @@ class Battle:
         for target in targets:
             if not target.alive or (chance is not None and self.rng.random() >= chance):
                 continue
+            context.went_off = True
             try:
                 value = context.hit_value if context.hit_value is not None else context.dealt
                 amount = formula.run(text, Resolver(self, actor, target, context, damage=value or 0.0))
@@ -1306,6 +1378,7 @@ class Battle:
                 continue
             if chance is not None and self.rng.random() >= chance:
                 continue
+            context.went_off = True
             amount = sum(target.max_hp * POISON[s.name] * max(s.turns, 0) for s in poisons)
             first = poisons[0]
             dealt = self.receive_fixed(target, first.producer, amount, related_status=first.name, scales_by_hp=False,
@@ -1315,6 +1388,12 @@ class Battle:
             reached.append(target)
             notes.append(f"poison activation {round(dealt)}")
             self.settle_deaths()
+
+    def receive_not_a_hit(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
+        """Damage that isn't a hit and isn't damage over time either (a status's own damage: Fire Mark). Here it is
+        received as any damage; encounters that count hits (the Hydra's Wrath) leave it out, as they do damage over
+        time."""
+        return self.receive(target, dealer, amount)
 
     def receive(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
         if target.has("BlockDamage"):
@@ -1408,6 +1487,7 @@ class Battle:
             if tally:
                 tally.missed_chance += 1
             return
+        context.went_off = True
         if not buff:
             if any(name.startswith(prefix) for prefix in target.immune) or target.has("BlockDebuff"):
                 if tally:
@@ -1542,6 +1622,7 @@ class SkillContext:
     dealt: float | None = None  # a hit-phase passive: the damage of the hit that set it off (DEALT_DMG)
     relation_target: Fighter | None = None  # a hit-phase passive: the target of the hit that set it off
     hit_value: float | None = None  # a hit-phase passive: that hit's value before DEF and damage-taken changes
+    went_off: bool = False  # an effect got past its condition and chance roll: starts a blessing's cooldown
 
 
 class Resolver:
@@ -1648,6 +1729,14 @@ class Resolver:
             "sameRelationProducerDamageCount": lambda: self.hits_from_producer(),
             "sameSkillCount": lambda: self.same_skill_count(),
             "relationProducerIsMinion": lambda: self.producer_is_minion(),
+            "ownersDoubleAscendLevel": lambda: float(owner.awakening),
+            "ownerId": lambda: self.fighter_id(owner, "ownerId"),
+            "targetId": lambda: self.fighter_id(target, "targetId"),
+            # The skill whose use set off a status's own effect (Fire Mark): who used it, and whether it is A1.
+            "skillProducerId": lambda: self.fighter_id(self.used_skill_context("skillProducerId").actor, "skillProducerId"),
+            "skillIsDefault": lambda: float(self.used_skill_context("skillIsDefault").skill.label == "A1"),
+            # The simulator plays no skill use an effect causes (counterattacks, ally attacks).
+            "skillCausedByEffect": lambda: 0.0,
         }
         if name in simple:
             return simple[name]()
@@ -1690,6 +1779,19 @@ class Resolver:
                 raise formula.Unsupported(name)
             return float(producer.side == owner.side)
         return None
+
+    def fighter_id(self, fighter: Fighter | None, name: str) -> float:
+        """A fighter's id in formulas (`name`: ownerId, targetId, skillProducerId): its place in the battle, from 1."""
+        if fighter is None:
+            raise formula.Unsupported(name)
+        return float(next(index for index, f in enumerate(self.battle.fighters, start=1) if f is fighter))
+
+    def used_skill_context(self, name: str) -> SkillContext:
+        """The skill use a status's own effect reacts to (for the formula name `name`); a passive's stand-in skill is
+        not one."""
+        if self.context is None or self.context.passive:
+            raise formula.Unsupported(name)
+        return self.context
 
     def hits_from_producer(self) -> float:
         """sameRelationProducerDamageCount: the hits the owner took from this hit's dealer before this one (Delay
@@ -1912,6 +2014,7 @@ class Simulator:
                               self.passives_for(champion_type, champion.get("skill_levels") or {})
                               + self.mastery_passives(champion) + self.set_passives(champion)
                               + self.blessing_passives(champion))
+            fighter.awakening = int(champion.get("awakening_level") or 0)
             fighter.priority = self.labels(fighter, entry.get("priority"))
             fighter.never = set(self.labels(fighter, entry.get("never"), add_a1=False))
             fighter.delays = {label: int(turns) for label, turns in (entry.get("delay") or {}).items()}
@@ -2046,9 +2149,12 @@ class Simulator:
         reached = [g for g in grades or [] if g["grade"] <= int(champion.get("awakening_level") or 0)]
         if not reached:
             return []
-        skill = self.knowledge.skills.get(str(reached[-1]["skill_id"])) or {}
+        skill_id = int(reached[-1]["skill_id"])
+        skill = self.knowledge.skills.get(str(skill_id)) or {}
         name = skill.get("name") or f"Blessing {champion.get('blessing_id')}"
-        return [{**effect, "skill_name": name, "blessing": True} for effect in skill.get("effects") or []]
+        # One skill may serve every grade, its effects split by ownersDoubleAscendLevel (Brimstone: 15% to 100%).
+        return [{**effect, "skill_name": name, "blessing": True, "blessing_skill_id": skill_id,
+                 "blessing_cooldown": int(skill.get("cooldown") or 0)} for effect in skill.get("effects") or []]
 
     def flag_unmodelled(self, fighter: Fighter, champion: dict[str, Any], champion_type: dict[str, Any]) -> None:
         for passive in fighter.passives:
@@ -2095,7 +2201,7 @@ class Simulator:
             fighter = Fighter(**{**template.__dict__, "stats": dict(template.stats), "base": dict(template.base),
                                  "cooldowns": {s.label: s.start_cooldown for s in template.skills}, "statuses": [],
                                  "hp": template.stats["health"], "stamina": 0, "turns_taken": 0, "alive": True,
-                                 "damage_dealt": 0.0, "counters": {}, "destroyed": {}})
+                                 "damage_dealt": 0.0, "counters": {}, "destroyed": {}, "passive_cooldowns": {}})
             fighters.append(fighter)
         return fighters
 
@@ -2247,6 +2353,13 @@ def assumptions(sim: Simulator) -> list[str]:
         "at turn start or end, on a death); effects they cause don't set off further passives. Artifact set skills run "
         "the same way when the knowledge file has them, and so do blessing skills (the skill for the highest awakening "
         "grade reached; assumed).",
+        "A blessing with a cooldown (Brimstone, 4 turns) starts it when one of its effects passes its condition and its "
+        "chance roll, landed or resisted; a failed roll leaves it ready for the next hit. It counts down at the start "
+        "of its owner's turns, like a skill's (recorded Clan Boss fights).",
+        "Fire Mark's own effect deals 25% of its holder's MAX HP to the holder (5% to its allies) after each skill but "
+        "A1, credited to its placer even after the placer has died; it isn't a hit. The Demon Lord caps it at 250,000. "
+        "In recorded Clan Boss fights each A2 and A3 of the boss under Fire Mark lost exactly 250,000, also while "
+        "Brimstone's owner was dead.",
         "A hit also sets off the passives of the target's teammates whose condition asks whether the target is their "
         "ally (Stoneguard's 15% less damage and its reflect), and its teammates' damage changes aimed at whoever is hit "
         "(For My Sins); other passives of a bystander don't react to it.",

@@ -535,3 +535,15 @@ def test_activated_poison_on_a_head_meets_the_heads_detonation_cap(knowledge):
     battle.apply_effect(detonate, battle_sim.SkillContext(hero, catalyst, decay), [hero], [decay], notes)
     assert notes == ["poison activation 5000"]  # 5 turns left x 1,000, not 5 x 5% of 60,000
     assert decay.hp == pytest.approx(decay.max_hp - 5000) and not decay.has("ContinuousDamage5p")
+
+
+def test_fire_mark_on_a_head_is_not_a_hit_for_wraths_counter(knowledge):
+    from test_battle_sim import FIRE_MARK_TYPES
+    knowledge.raw.setdefault("status_effects", {}).update(FIRE_MARK_TYPES)
+    battle, (hero, decay, torment) = wrath_battle(knowledge)
+    torment.statuses.append(battle_sim.Status("FireMark", 2, hero, False))
+    notes = []
+    lash = battle_sim.Skill("A2", "Lash", 2602, 3, 0, "AliveEnemies", [effect("Damage", "Target", "1*ATK")])
+    battle.use_skill(torment, lash, notes)
+    assert f"FireMark {round(torment.max_hp * 0.25)} on Head of Torment" in notes
+    assert battle.hit_counter(torment).value == 0

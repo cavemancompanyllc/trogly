@@ -429,6 +429,14 @@ class HydraBattle(Battle):
         finally:
             self.over_time = False
 
+    def receive_not_a_hit(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
+        """A status's own damage (Fire Mark) isn't a hit: like damage over time, Wrath's counter doesn't count it."""
+        self.over_time = True
+        try:
+            return super().receive_not_a_hit(target, dealer, amount)
+        finally:
+            self.over_time = False
+
     def choose_skill(self, actor: Fighter) -> sim_core.Skill | None:
         feast = next((s for s in actor.skills if "Devour" in s.kinds()), None)
         if feast is not None and not self.digesting(actor) and not actor.has("Provoke") and not actor.has("BlockActiveSkills"):

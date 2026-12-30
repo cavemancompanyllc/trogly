@@ -1776,3 +1776,231 @@ def test_and_or_skip_a_side_they_cannot_read_only_when_the_other_side_decides():
         formula.run("unknown||zero", values)
     with pytest.raises(formula.Unsupported):
         formula.run("unknown&&known", values)
+
+
+# Brimstone (blessing) and Fire Mark
+
+FIRE_MARK_TYPES = {"FireMark": {"id": 740, "effect": {
+    "kind": "FireMark", "multiplier": "(0.2*(ownerId==targetId)+0.05)*TRG_HP", "target": "OwnerAllies",
+    "condition": "skillProducerId==ownerId&&!skillIsDefault&&!skillCausedByEffect",
+    "relation": {"effect_id": None, "kinds": [], "phases": ["AfterSkillUsed"]},
+    "damage_params": {"defence_modifier": -1, "is_fixed": True}}}}
+FIRE_MARK_CAP = {**effect("ChangeDamageMultiplier", "Owner", "-(DMG_MUL-250000)",
+                          condition="reletionEffectScalesByTargetHp&&DMG_MUL>=250000"),
+                 "passive": True, "relation": {"effect_id": None, "kinds": ["FireMark"], "phases": ["BeforeDamageCalculated"]}}
+BRIMSTONE_ID = 700190
+
+
+def brimstone_effect(effect_id, chance, level):
+    condition = ("isOwnerProduceRelatedEffect&&!relationTargetIsAlly&&EnemyTeamAppliedEffectsTotalCountOfKind("
+                 f"FireMark_KindId)==0&&ownersDoubleAscendLevel=={level}")
+    return {**effect("ApplyDebuff", "RelationTarget", statuses=[("FireMark", 2)], chance=chance, condition=condition),
+            "id": effect_id, "passive": True, "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterDamageDealt"]}}
+
+
+def on_own_hit(kind, target="RelationTarget", effect_id=7001905, **options):
+    """A blessing effect set off by its owner's hits."""
+    return {**effect(kind, target, condition="isOwnerProduceRelatedEffect", **options), "id": effect_id, "passive": True,
+            "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterDamageDealt"]}}
+
+
+def fire_mark_battle(knowledge, awakening=5, roll=0.5, cap=True, effects=None):
+    """The Poisoner with a Brimstone-like blessing (60% at awakening 5, sure at 6, cooldown 4; or `effects`), the Medic,
+    and the boss; every random roll returns `roll`."""
+    knowledge.raw["status_effects"] = FIRE_MARK_TYPES
+    knowledge.raw["blessing_skills"] = {"4101": [{"grade": 1, "skill_id": BRIMSTONE_ID}, {"grade": 6, "skill_id": BRIMSTONE_ID}]}
+    knowledge.raw["skills"][str(BRIMSTONE_ID)] = skill("Brimstone", 4, targets=None, effects=effects or [
+        brimstone_effect(7001903, 0.6, 5), brimstone_effect(7001904, None, 6)])
+    if cap:
+        knowledge.raw["skills"]["907"] = skill("Infernal Resilience [P]", targets=None, effects=[FIRE_MARK_CAP])
+        boss_type = next(t for t in knowledge.raw["champion_types"] if t["type_id"] == 9000)
+        knowledge.types[9000] = {**boss_type, "skill_ids": boss_type["skill_ids"] + [907]}
+    state = json.loads(json.dumps(STATE))
+    state["champions"][0].update(blessing_id="4101", awakening_level=awakening)
+    sim = battle_sim.Simulator(knowledge, state)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    hero, medic, boss = sim.fresh_copy(sim.team_fighters([{"champion": "Poisoner"}, {"champion": "Medic"}])
+                                       + [sim.boss_fighter(stage, None)])
+    battle = battle_sim.Battle(sim, [hero, medic, boss], 1, record=False)
+    battle.rng.random = lambda: roll
+    return battle, hero, medic, boss
+
+
+def jab(battle, hero):
+    battle.use_skill(hero, hero.skills[0], [])
+
+
+def fire_marks(fighter):
+    return [(s.name, s.turns, s.producer) for s in fighter.statuses if s.name == "FireMark"]
+
+
+def test_brimstone_places_fire_mark_after_its_owners_hit_and_starts_its_cooldown(knowledge):
+    battle, hero, _, boss = fire_mark_battle(knowledge)
+    jab(battle, hero)
+    assert fire_marks(boss) == [("FireMark", 2, hero)]
+    assert hero.passive_cooldowns == {BRIMSTONE_ID: 4}
+    # On cooldown it doesn't go off again, even with the mark gone.
+    boss.statuses = []
+    jab(battle, hero)
+    assert fire_marks(boss) == []
+    # The next run starts with the blessing ready.
+    assert battle.sim.fresh_copy([hero])[0].passive_cooldowns == {}
+
+
+def test_every_effect_a_hit_sets_off_runs_before_the_blessings_cooldown_starts(knowledge):
+    battle, hero, _, boss = fire_mark_battle(knowledge, effects=[
+        on_own_hit("ApplyDebuff", statuses=[("DecreaseDefence60", 2)], effect_id=7001906),
+        on_own_hit("ApplyDebuff", statuses=[("FireMark", 2)], effect_id=7001907)])
+    jab(battle, hero)
+    assert sorted(s.name for s in boss.statuses) == ["DecreaseDefence60", "FireMark"]
+    assert hero.passive_cooldowns == {BRIMSTONE_ID: 4}
+
+
+@pytest.mark.parametrize("roll, cooldown", [(0.7, {}), (0.5, {BRIMSTONE_ID: 4})])
+def test_a_blessing_hit_starts_the_cooldown_only_when_its_roll_passes(knowledge, roll, cooldown):
+    battle, hero, _, _ = fire_mark_battle(knowledge, roll=roll, effects=[
+        on_own_hit("Damage", multiplier="100", chance=0.6)])
+    jab(battle, hero)
+    assert hero.passive_cooldowns == cooldown
+
+
+@pytest.mark.parametrize("roll, cooldown", [(0.15, {}), (0.05, {BRIMSTONE_ID: 4})])
+def test_a_turn_meter_blessing_starts_the_cooldown_only_when_its_own_roll_passes(knowledge, roll, cooldown):
+    battle, hero, _, _ = fire_mark_battle(knowledge, roll=roll, effects=[
+        on_own_hit("IncreaseStamina", "Owner", multiplier="0.1*MAX_STAMINA", chance=0.1)])
+    jab(battle, hero)
+    assert hero.passive_cooldowns == cooldown
+
+
+ROLLED = {
+    "Damage": dict(target="Target", multiplier="100"),
+    "ApplyDebuff": dict(target="Target", statuses=[("DecreaseDefence60", 1)]),
+    "IncreaseStamina": dict(target="Owner", multiplier="0.1*MAX_STAMINA"),
+    "ReduceStamina": dict(target="Target", multiplier="0.1*MAX_STAMINA"),
+    "ExtraTurn": dict(target="Owner"),
+    "DestroyStats": dict(target="Target", multiplier="0.05*TRG_B_ATK"),
+    "PassiveReflectDamage": dict(target="Target", multiplier="DMG_MUL*0.3"),
+    "DetonateContinuousDamage": dict(target="Target"),
+}
+ROLLED_TEXT = "Each hit decreases the target's ATK by 5% (stacks up to 25%). Instantly activates all [Poison] debuffs."
+
+
+@pytest.mark.parametrize("roll, went_off", [(0.15, False), (0.05, True)])
+@pytest.mark.parametrize("kind", sorted(ROLLED))
+def test_an_effect_that_rolls_its_chance_goes_off_only_once_the_roll_passes(knowledge, kind, roll, went_off):
+    battle, hero, _, boss = fire_mark_battle(knowledge, roll=roll)
+    boss.statuses.append(battle_sim.Status("ContinuousDamage5p", 2, hero, False))
+    rolled = {**effect(kind, chance=0.1, **ROLLED[kind]), "id": 7001911, "passive": True}
+    blessing = battle_sim.Skill("P", "Blessing", 0, 0, 0, None, [rolled], description=ROLLED_TEXT)
+    context = battle_sim.SkillContext(hero, blessing, boss, passive=True, hit_value=1000.0)
+    battle.apply_effect(rolled, context, [hero], [boss], [])
+    assert context.went_off is went_off
+
+
+def test_a_skill_use_name_in_a_passive_is_reported_by_its_own_name(knowledge):
+    # Harmonic Impulse's shape: !skillIsDefault on a passive, which has no skill use of its own to read.
+    battle, hero, _, boss = fire_mark_battle(knowledge)
+    impulse = {**effect("ReduceCooldown", "Owner", condition="ownerIsRelatedEffectTarget&&!skillIsDefault"),
+               "id": 7001912, "passive": True}
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Harmonic Impulse", 0, 0, 0, None, [impulse]), boss,
+                                      passive=True, owner_produces=False)
+    battle.apply_effect(impulse, context, [hero], [boss], [])
+    assert "Harmonic Impulse: condition uses skillIsDefault" in battle.sim.missing[hero.name]
+
+
+@pytest.mark.parametrize("linked, cooldown", [(False, {}), (True, {BRIMSTONE_ID: 4})])
+def test_a_blessing_effect_without_condition_or_tie_to_an_effect_does_not_start_the_cooldown(knowledge, linked, cooldown):
+    knowledge.raw["skills"]["11"]["effects"][0]["id"] = 111
+    fear = {**effect("ApplyDebuff", "RelationTarget", statuses=[("DecreaseDefence60", 1)]), "id": 7001908,
+            "passive": True, "relation": {"effect_id": 111 if linked else None, "kinds": [], "phases": ["AfterDamageDealt"]}}
+    battle, hero, _, boss = fire_mark_battle(knowledge, effects=[fear])
+    jab(battle, hero)
+    assert boss.has("DecreaseDefence60")  # it goes off either way
+    assert hero.passive_cooldowns == cooldown
+
+
+def test_a_blessing_debuff_tied_to_its_own_hit_never_lands_on_its_owner_when_the_owner_is_hit(knowledge):
+    # Soul Reap's shape: [Fear] tied to the blessing's own damage effect, no condition.
+    reap = {**effect("Damage", "AllEnemies", "100", condition="isOwnerProduceRelatedEffect"), "id": 7001909,
+            "passive": True, "relation": {"effect_id": None, "kinds": [], "phases": ["AfterSkillUsed"]},
+            "damage_params": {"is_fixed": True}}
+    fear = {**effect("ApplyDebuff", "RelationTarget", statuses=[("Fear2", 1)]), "id": 7001910, "passive": True,
+            "relation": {"effect_id": 7001909, "kinds": [], "phases": ["AfterDamageDealt"]}}
+    battle, hero, _, boss = fire_mark_battle(knowledge, effects=[reap, fear])
+    battle.use_skill(boss, boss.skills[1], [])  # the boss's AoE hits the owner
+    assert not hero.has("Fear2")
+
+
+def test_fire_mark_stops_once_its_holder_dies(knowledge):
+    battle, hero, medic, boss = fire_mark_battle(knowledge, cap=False)
+    medic.hp = medic.max_hp * 0.1
+    medic.statuses += [battle_sim.Status("FireMark", 2, boss, False), battle_sim.Status("FireMark", 2, boss, False)]
+    battle.use_skill(medic, medic.skills[1], [])
+    assert not medic.alive
+    assert hero.hp == pytest.approx(hero.max_hp * 0.95)  # the second mark on the dead holder did nothing
+
+
+def test_a_blessing_effect_without_a_roll_starts_the_cooldown_once_its_condition_passes(knowledge):
+    battle, hero, _, _ = fire_mark_battle(knowledge, effects=[on_own_hit("Heal", "Owner", multiplier="100")])
+    jab(battle, hero)
+    assert hero.passive_cooldowns == {BRIMSTONE_ID: 4}
+
+
+def test_brimstone_does_not_place_a_second_fire_mark_on_the_enemy_team(knowledge):
+    battle, hero, medic, boss = fire_mark_battle(knowledge)
+    boss.statuses.append(battle_sim.Status("FireMark", 1, medic, False))
+    jab(battle, hero)
+    assert fire_marks(boss) == [("FireMark", 1, medic)]
+    assert battle.tallies.get("FireMark") is None and hero.passive_cooldowns == {}
+
+
+def test_brimstones_chance_follows_the_owners_awakening_level(knowledge):
+    # A roll of 0.7 misses the 60% at awakening 5 but not the sure placement at 6.
+    battle, hero, _, boss = fire_mark_battle(knowledge, awakening=5, roll=0.7)
+    jab(battle, hero)
+    assert fire_marks(boss) == []
+    battle, hero, _, boss = fire_mark_battle(knowledge, awakening=6, roll=0.7)
+    jab(battle, hero)
+    assert fire_marks(boss) == [("FireMark", 2, hero)]
+
+
+def test_a_failed_roll_leaves_brimstone_ready_but_a_resisted_mark_starts_its_cooldown(knowledge):
+    battle, hero, _, boss = fire_mark_battle(knowledge, roll=0.7)
+    jab(battle, hero)
+    assert hero.passive_cooldowns == {} and battle.tallies["FireMark"].missed_chance == 1
+    battle, hero, _, boss = fire_mark_battle(knowledge, roll=0.5)
+    boss.stats["resistance"] = 10_000
+    jab(battle, hero)
+    assert fire_marks(boss) == [] and battle.tallies["FireMark"].resisted == 1
+    assert hero.passive_cooldowns == {BRIMSTONE_ID: 4}
+
+
+def test_brimstones_cooldown_counts_down_at_the_start_of_its_owners_turns(knowledge):
+    battle, hero, _, boss = fire_mark_battle(knowledge)
+    hero.turns_taken = 1
+    hero.passive_cooldowns = {BRIMSTONE_ID: 4}
+    for _ in range(3):
+        battle.take_turn(hero)
+    assert hero.passive_cooldowns == {BRIMSTONE_ID: 1} and fire_marks(boss) == []
+    battle.take_turn(hero)  # ready again at the start of the 4th turn: the turn's hit places the mark
+    assert fire_marks(boss) == [("FireMark", 2, hero)]
+
+
+def test_fire_mark_hits_its_holder_after_a_skill_other_than_a1_capped_and_credited_to_its_placer(knowledge):
+    battle, hero, _, boss = fire_mark_battle(knowledge)
+    boss.statuses.append(battle_sim.Status("FireMark", 2, hero, False))
+    notes = []
+    battle.use_skill(boss, boss.skills[0], notes)  # A1: Fire Mark stays quiet
+    assert hero.damage_dealt == 0 and not any(n.startswith("FireMark") for n in notes)
+    battle.use_skill(boss, boss.skills[1], notes)  # A2: 25% of the boss's MAX HP, cut to the cap
+    assert hero.damage_dealt == pytest.approx(250_000)
+    assert "FireMark 250000 on Demon Lord" in notes
+
+
+def test_without_a_cap_fire_mark_deals_a_quarter_of_its_holders_max_hp_and_5_percent_to_its_allies(knowledge):
+    battle, hero, medic, boss = fire_mark_battle(knowledge, cap=False)
+    medic.statuses.append(battle_sim.Status("FireMark", 2, boss, False))
+    battle.use_skill(medic, medic.skills[1], [])  # Second Wind: no one to revive, but a skill other than A1
+    assert medic.hp == pytest.approx(medic.max_hp * 0.75)
+    assert hero.hp == pytest.approx(hero.max_hp * 0.95)
+    assert boss.damage_dealt == pytest.approx(medic.max_hp * 0.25 + hero.max_hp * 0.05)
