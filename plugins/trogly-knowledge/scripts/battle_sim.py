@@ -83,6 +83,17 @@ STATUS_DAMAGE_TARGETS = {"OwnerAllies"}
 # Effect kinds that roll their own chance: a blessing's cooldown starts only once that roll passes (SkillContext.went_off).
 ROLLED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "IncreaseStamina", "ReduceStamina", "ExtraTurn", "DestroyStats",
                 "PassiveReflectDamage", "DetonateContinuousDamage"}
+# Counterattacks. A passive one (Full Synchronization's 35%, the Retribution mastery, the Counterattack sets) rolls on
+# each hit its condition accepts; the Counterattack buff's own effect (StatusCounterattack) counters every hit from an
+# enemy's skill. Its holder then uses its A1 on the attacker once that enemy's skill is over. Recorded Clan Boss fights
+# (574 counterattacks in 177 logged battles): always the default skill, never twice by one champion in one turn.
+COUNTER_KIND = "PassiveCounterattack"
+STATUS_COUNTER_KIND = "StatusCounterattack"
+# The Counterattack buff's own effect names AfterEffectAppliedOnTarget for the Damage kind: the hit has landed on its
+# holder. Read as one more hit phase for it alone (assumed: no recorded fight had the buff).
+STATUS_COUNTER_PHASES = ["AfterDamageDealt"]
+# A formula's code for the source of a skill (relatedSkillSource == Hero_Skill): a champion's or boss's own skill.
+HERO_SKILL_SOURCE = "Hero_Skill"
 
 # The shared Clever brain's damage-skill rules (Brains..cctor 0x182E1ADE0): score added when the target has the status.
 CLEVER_TARGET_HAS = {
@@ -108,7 +119,7 @@ SUPPORTED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "Heal", "Revive", "Incr
                    "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects", "ActionForVisualization",
                    "ChangeCalculatedDamage", "PassiveReflectDamage", "DetonateContinuousDamage", "DestroyStats",
                    "SetSpecificHeroCounter", "ExcludeHitType", "ChangeDefenceModifier", "PassiveChangeStats",
-                   "SetHeroCounter", "ActivateSkill"}
+                   "SetHeroCounter", "ActivateSkill", COUNTER_KIND}
 # Passive effects that do something when set off (the rest change damage or block effects, handled where those happen).
 TRIGGERED_KINDS = SUPPORTED_KINDS - {"ChangeDamageMultiplier", "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects",
                                      "ActionForVisualization", "ChangeCalculatedDamage", "ExcludeHitType",
@@ -496,6 +507,10 @@ class Battle:
         self.effect_uses: dict[tuple[str, Any], int] = {}  # (side, effect id): times it went off this battle
         # (target, dealer) object ids: hits the target has taken from that dealer (sameRelationProducerDamageCount).
         self.hits_taken: dict[tuple[int, int], int] = {}
+        # Counterattacks waiting for the enemy skill that set them off to end: (counterer, the attacker).
+        self.pending_counters: list[tuple[Fighter, Fighter | None]] = []
+        self.countering: Fighter | None = None  # the champion whose counterattack is being played
+        self.skill_depth = 0  # skill uses under way (an activated skill runs inside the one that activated it)
 
     # Passive effect kinds only one kind of encounter acts on (the Hydra's Hunger counters, the Chimera's Trials).
     encounter_kinds: frozenset[str] = frozenset()
@@ -662,11 +677,15 @@ class Battle:
 
     # Effects
 
-    def use_skill(self, actor: Fighter, skill: Skill, notes: list[str]) -> None:
+    def use_skill(self, actor: Fighter, skill: Skill, notes: list[str], target: Fighter | None = None) -> None:
+        """Plays one skill use; `target` is the enemy a counterattack answers. Counterattacks its hits set off follow
+        once the outermost skill use is over: in recorded Clan Boss fights the counter's hit came after every effect of
+        the boss's skill, its Fire Mark damage included."""
         allies = [f for f in self.fighters if f.side == actor.side]
         enemies = [f for f in self.fighters if f.side != actor.side]
-        chosen = self.pick_target(actor, skill, allies, enemies)
+        chosen = target if target is not None else self.pick_target(actor, skill, allies, enemies)
         context = SkillContext(actor=actor, skill=skill, chosen=chosen)
+        self.skill_depth += 1
         for effect in skill.effects:
             if effect.get("passive"):
                 continue
@@ -675,6 +694,56 @@ class Battle:
             self.status_damage_after_skill(actor, skill, notes)
         if actor.alive:
             self.fire(actor, SKILL_PHASES, notes, kinds=skill.kinds(), other=chosen, trigger=context)
+        self.skill_depth -= 1
+        if self.skill_depth == 0 and self.pending_counters:
+            self.counterattacks(notes)
+
+    def queue_counter(self, owner: Fighter, effect: dict[str, Any], targets: list[Fighter], chance: float | None,
+                      context: "SkillContext") -> None:
+        """A counterattack effect past its condition: rolls its chance and, if it passes, books the owner's counter on
+        the attacker. Each hit rolls on its own until one passes; then that champion has its counter for this skill
+        and rolls no more (recorded Clan Boss fights: Ezio countered 19 of 27 Crash Throughs, 4 hits each, and 16 of
+        29 Belittles, 2 hits, against 82% and 58% for a 35% roll per hit; at most one counter per champion per turn in
+        574). A once-per-skill or once-per-turn mark in its condition (canUniqueApplyForSkill) is set when the counter
+        is booked, not when a roll fails, so each hit keeps its roll until then."""
+        if chance is not None and self.rng.random() >= chance:
+            return
+        attacker = targets[0] if targets else context.chosen
+        self.pending_counters.append((owner, attacker))
+        condition = effect.get("condition") or ""
+        for scope, name in (("turn", "canUniqueApplyForTurn"), ("skill", "canUniqueApplyForSkill")):
+            if name in condition:
+                self.unique_applied.add((owner.name, effect.get("id"), scope))
+        if "canUniqueApplyForTargetCurrentTurn" in condition and attacker is not None:
+            self.unique_applied.add((owner.name, effect.get("id"), attacker.name))
+
+    def counter_open(self, owner: Fighter) -> bool:
+        """Whether a counterattack effect of the owner's may still go off: not while a counterattack is being played (a
+        counterattack sets off no counterattack, whatever the effect's condition says) and not once the owner has its
+        counter booked for this skill. Checked before the effect's condition, use count and roll."""
+        return self.countering is None and not any(counterer is owner for counterer, _ in self.pending_counters)
+
+    def counterattacks(self, notes: list[str]) -> None:
+        """Plays the booked counterattacks, in the order they were booked: each champion uses its A1 on its attacker.
+        A counter takes no turn: turn meter, cooldowns and turn counts stay as they are; the A1's own effects and the
+        passives its hits set off work as on a turn (recorded: its Decrease DEF, Warmaster, Monster Hunter's turn
+        meter), except what asks for its owner's turn (isOwnersTurn: Demonbreaker's extra turn didn't come). A
+        champion under a turn-skipping debuff by then doesn't counter (Ezio never countered the Demon Lord's stunning A1
+        in 19 hits, where a 35% roll would have given about 7), nor does a dead one (assumed)."""
+        pending, self.pending_counters = self.pending_counters, []
+        for counterer, attacker in pending:
+            if not counterer.alive or attacker is None or not attacker.alive:
+                continue
+            if any(status_family(s.name) in SKIP_TURN or s.name in SKIP_TURN for s in counterer.statuses):
+                continue
+            skill = next((s for s in counterer.skills if s.label == "A1"), None)
+            if skill is None:
+                continue
+            notes.append(f"{counterer.name} counterattacks")
+            self.countering = counterer
+            self.use_skill(counterer, skill, notes, target=attacker)
+            self.countering = None
+        self.pending_counters = []
 
     def status_damage_after_skill(self, actor: Fighter, skill: Skill, notes: list[str]) -> None:
         """Statuses on the actor whose own effect deals fixed damage when their holder uses a skill (phase
@@ -728,7 +797,7 @@ class Battle:
         if trigger is not None and trigger.passive:
             return
         went_off: dict[int, int] = {}
-        for passive in owner.passives:
+        for passive in owner.passives + self.status_counters(owner):
             cooldown = passive.get("blessing_cooldown")
             if cooldown and owner.passive_cooldowns.get(passive["blessing_skill_id"], 0) > 0:
                 continue
@@ -771,6 +840,19 @@ class Battle:
         # effect this trigger sets off has run, so effects of one skill on the same trigger all get their chance.
         owner.passive_cooldowns.update(went_off)
 
+    def status_counters(self, owner: Fighter) -> list[dict[str, Any]]:
+        """The Counterattack buff on the owner, as the passive counterattack its own effect (StatusCounterattack) is:
+        no chance roll, the buff's condition (a hit from an enemy's skill), on each hit (STATUS_COUNTER_PHASES)."""
+        found = []
+        for status in owner.statuses:
+            own = (self.sim.status_types.get(status.name) or {}).get("effect") or {}
+            if own.get("kind") != STATUS_COUNTER_KIND:
+                continue
+            relation = dict(own.get("relation") or {})
+            relation["phases"] = STATUS_COUNTER_PHASES
+            found.append({**own, "kind": COUNTER_KIND, "relation": relation, "skill_name": status.name, "passive": True})
+        return found
+
     def pick_target(self, actor: Fighter, skill: Skill, allies: list[Fighter], enemies: list[Fighter]) -> Fighter | None:
         alive_enemies = [e for e in enemies if e.alive]
         alive_allies = [a for a in allies if a.alive]
@@ -798,6 +880,8 @@ class Battle:
         actor = context.actor
         if kind not in SUPPORTED_KINDS:
             self.sim.miss(actor, f"{context.skill.name}: {kind} effect")
+            return
+        if kind == COUNTER_KIND and not self.counter_open(actor):
             return
         if kind == "ExcludeHitType" and not effect.get("excluded_hit"):
             # Only a passive whose text names the hit type it takes away is read (crit_excluded); an active skill's
@@ -828,9 +912,9 @@ class Battle:
                 return
             if kind == "ExtraTurn" and not passing:
                 return
-            if "canUniqueApplyForTurn" in effect["condition"]:
+            if "canUniqueApplyForTurn" in effect["condition"] and kind != COUNTER_KIND:
                 self.unique_applied.add((actor.name, effect.get("id"), "turn"))
-            if "canUniqueApplyForSkill" in effect["condition"]:
+            if "canUniqueApplyForSkill" in effect["condition"] and kind != COUNTER_KIND:
                 self.unique_applied.add((actor.name, effect.get("id"), "skill"))
         self.count_use(actor, effect)
         chance = effect.get("chance")
@@ -860,6 +944,8 @@ class Battle:
                 self.set_hero_counter(effect, context, targets, notes)  # per-hit ones already ran in deal_damage
         elif kind == "ActivateSkill":
             self.activate_skill(effect, context, notes)
+        elif kind == COUNTER_KIND:
+            self.queue_counter(actor, effect, targets, chance, context)
         elif kind == "PassiveReflectDamage":
             self.reflect(effect, context, targets, chance, allies, enemies, notes)
         elif kind in ("ApplyBuff", "ApplyDebuff"):
@@ -1324,8 +1410,12 @@ class Battle:
             # The hit's value before damage-taken statuses, DEF and reductions (with the base-value passives in, so
             # Stoneguard's DMG_MUL/0.85 undoes its own cut): what a reflect's DMG_MUL reads. In a recorded fight the 15%
             # reflects averaged 3.3k while the hits took 4.2k HP each, so it isn't the HP lost.
+            # A counterattack's own hits take the game's counterattack modifier (-25%). Recorded Clan Boss fights: Ezio's
+            # counter A1 hit 0.67 to 0.68 of his A1 on his turns, with and without Decrease DEF on the boss; his
+            # Warmaster on a counter (fixed, a passive's) was the same as on a turn.
+            counter = self.sim.constants["counterattack_modifier"] if self.countering is actor and not context.passive else 0.0
             hit_value = amount * rules.damage_multipliers(
-                relation, hit, actor.stat("critical_damage"), context.skill.damage_bonus, 0.0,
+                relation, hit, actor.stat("critical_damage"), context.skill.damage_bonus, counter,
                 rules.stat_damage_modifier({}, {}, self.sim.area, actor.boss, target.boss), self.sim.constants)
             amount = hit_value * self.status_multiplier(actor, target, effect, context)
             # A fixed hit (Warmaster, Giant Slayer) takes no DEF changes and rolls none: in a recorded Clan Boss fight
@@ -1717,15 +1807,20 @@ class Battle:
         if name == "Shield":
             value = self.shield_value(context, target)
         existing = next((s for s in target.statuses if s.name == name and not (self.sim.stacks_apart(name) or name == "Burn")), None)
+        # A counterattack's status on the champion whose turn it is skips that turn's countdown too: in recorded Clan
+        # Boss fights Ezio's counter placed Decrease DEF 60% (2 turns) on the Demon Lord during its turn 15 times, and
+        # the boss still had all 2 turns of it (3 with Master Hexer) at the next turn, one at 1 turn refreshed included.
+        countered = self.countering is not None and target is self.turn_owner
         if existing is not None:
             existing.turns = max(existing.turns, turns)
             existing.value = max(existing.value, value)
             existing.producer = actor
+            existing.fresh = existing.fresh or countered
         else:
             # Only a status placed on its producer during the producer's own turn skips that turn's countdown; one a
             # passive places on its owner during someone else's turn counts down at the end of the owner's next turn.
             target.statuses.append(Status(name, turns, actor, buff, value,
-                                          fresh=target is actor and self.turn_owner in (None, actor)))
+                                          fresh=(target is actor and self.turn_owner in (None, actor)) or countered))
         notes.append(f"{name} on {target.name}")
 
     def shield_value(self, context: "SkillContext", target: Fighter) -> float:
@@ -1933,10 +2028,14 @@ class Resolver:
             "relationDamageIsNotHit": lambda: float(self.related_status is not None),
             "relationProducerIsBoss": lambda: float(self.related_producer is not None and self.related_producer.boss),
             "RelationProducerBuffCount": lambda: self.call("RelationProducerBuffCount", []),
-            # The simulator plays no ally attacks (TeamAttack) and no counterattacks, so no hit comes from either.
+            # The simulator plays no ally attacks (TeamAttack), so no hit comes from one. Counterattacks it plays: a
+            # passive's hit belongs to one while it is being played (passives go off as the hit lands).
             "effectThatCausedRelationSkillKindId": lambda: 0.0,
             "TeamAttack_KindId": lambda: float(status_code("TeamAttack_KindId")),
-            "relatedEffectIsInCounterattack": lambda: 0.0,
+            "relatedEffectIsInCounterattack": lambda: float(self.battle.countering is not None),
+            "isAlreadyCounterattack": lambda: float(self.battle.countering is not None),
+            "relatedSkillSource": lambda: self.skill_source(),
+            HERO_SKILL_SOURCE: lambda: float(status_code(HERO_SKILL_SOURCE)),
             "canUniqueApplyForTurn": lambda: float(self.unique_key("turn") not in self.battle.unique_applied),
             # Once per skill use; the set clears every turn, and the passives using it fire at most once per turn.
             "canUniqueApplyForSkill": lambda: float(self.unique_key("skill") not in self.battle.unique_applied),
@@ -1950,8 +2049,8 @@ class Resolver:
             # The skill whose use set off a status's own effect (Fire Mark): who used it, and whether it is A1.
             "skillProducerId": lambda: self.fighter_id(self.used_skill_context("skillProducerId").actor, "skillProducerId"),
             "skillIsDefault": lambda: float(self.used_skill_context("skillIsDefault").skill.label == "A1"),
-            # The simulator plays no skill use an effect causes (counterattacks, ally attacks).
-            "skillCausedByEffect": lambda: 0.0,
+            # Of the skill uses an effect causes, the simulator plays counterattacks only (no ally attacks).
+            "skillCausedByEffect": lambda: float(self.battle.countering is not None),
             "relationSkillId": lambda: float(self.used_skill_context("relationSkillId").skill.skill_id),
             # A hero skill's effect, or any effect a passive reacts to (Swift Justice: a Stun it placed), set this off,
             # so there is a relation; with no skill use and no such effect (a turn's start) there is none.
@@ -2012,6 +2111,14 @@ class Resolver:
         if self.context is None or self.context.passive:
             raise formula.Unsupported(name)
         return self.context
+
+    def skill_source(self) -> float:
+        """relatedSkillSource for a passive set off by an effect of a skill use (a hit): that skill is a champion's or
+        boss's own (Hero_Skill). An effect of a passive (a reflect's follow-up, a mastery's hit) isn't told apart."""
+        if (self.context is None or not self.context.passive or self.related_effect is None
+                or self.related_effect.get("passive")):
+            raise formula.Unsupported("relatedSkillSource")
+        return float(status_code(HERO_SKILL_SOURCE))
 
     def hits_from_producer(self) -> float:
         """sameRelationProducerDamageCount: the hits the owner took from this hit's dealer before this one (Delay
@@ -2634,6 +2741,14 @@ def assumptions(sim: Simulator) -> list[str]:
         "before statuses, which fit a recorded Clan Boss fight; the calculated base ATK didn't.",
         "Effects that change a hit's DEF modifier (Back to the Abyss's extra 25% on bosses, Helmsmasher, Slayer) add "
         "to the hit's own ignore-DEF, kept between 0 and all DEF ignored.",
+        "Counterattacks (Full Synchronization, Retribution, Counterattack sets and buff) roll on each hit their condition "
+        "accepts until one passes, at most one per champion per enemy skill; after that skill the champion uses its A1 "
+        "on the attacker without taking a turn, unless dead or stunned (recorded Clan Boss fights). Its debuffs on the "
+        "boss don't count down at the end of the boss's turn they land in (recorded). The Counterattack buff counters "
+        "every hit from an enemy's skill (assumed from the game data; no recorded fight had it). Counter rolls draw on "
+        "the battle's one random stream, so a team with a counter source plays different seeded runs than before "
+        "counters were simulated. A counter goes straight at its attacker: nothing redirects it (Mischief's redirect, "
+        "Provoke; unverified).",
     ]
     if sim.fallback_statuses:
         notes.append("This knowledge file predates the export of status effect types, so "

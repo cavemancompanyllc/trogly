@@ -2400,3 +2400,297 @@ def test_a_passives_hit_leaves_the_skills_own_def_changes_alone(knowledge, monke
     stand_in = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Kit", 0, 0, 0, None, [hit, tied]), None, passive=True)
     battle.deal_damage(hit, stand_in, boss, [])
     assert hero.damage_dealt == pytest.approx(3000 * rules.defence_factor(1500, 0, -0.25))
+
+
+# Counterattacks (recorded Clan Boss fights: Full Synchronization's 35% per hit, Retribution, the boss's A1 stun)
+
+
+RIPOSTE = {**effect("PassiveCounterattack", "RelationProducer", chance=0.35,
+                    condition="ownerIsRelatedEffectTarget&&!relationProducerIsAlly&&!isAlreadyCounterattack"),
+           "passive": True, "id": 5201, "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterDamageDealt"]}}
+COUNTER_STATUS_TYPES = {
+    "Counterattack": {"id": 50, "effect": {
+        "kind": "StatusCounterattack", "chance": None, "count": 1, "multiplier": None, "target": "RelationProducer",
+        "condition": "ownerIsRelatedEffectTarget && !isAlreadyCounterattack && relatedSkillSource == Hero_Skill",
+        "statuses": [], "id": 50, "passive": False, "relation": {"effect_id": None, "kinds": ["Damage"],
+                                                                  "phases": ["AfterEffectAppliedOnTarget"]}}},
+}
+
+
+class Rolls:
+    """A random generator whose rolls come from a list, in order; `taken` holds the ones used."""
+
+    def __init__(self, values):
+        self.values, self.taken = list(values), []
+
+    def __call__(self):
+        self.taken.append(self.values.pop(0) if self.values else 0.99)
+        return self.taken[-1]
+
+
+def counter_battle(knowledge, monkeypatch, riposte=(RIPOSTE,), strike=None, rolls=(), status_types=None, bosses=1):
+    """The Duelist (A1 Strike: 1x ATK and a sure 60% Decrease DEF for 2 turns; passive Riposte), the Tank and the boss
+    (`bosses` copies), the boss's turn under way. Normal hits only, no damage roll, nothing resisted; random rolls come
+    from `rolls`, then 0.99."""
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    monkeypatch.setattr(rules, "is_resisted", lambda accuracy, resistance, rng: False)
+    monkeypatch.setattr(rules, "hit_type", lambda *args, **kwargs: rules.NORMAL)
+    if status_types is not None:
+        knowledge.raw["status_effects"] = status_types
+    knowledge.raw["battle"]["counterattack_modifier"] = -0.25
+    knowledge.raw["skills"]["51"] = skill("Strike", effects=strike or [
+        {**effect("Damage", multiplier="1*ATK"), "id": 5101},
+        {**effect("ApplyDebuff", "RelationTarget", statuses=[("DecreaseDefence60", 2)]), "id": 5102}])
+    knowledge.raw["skills"]["52"] = skill("Riposte [P]", targets=None, effects=list(riposte))
+    duelist_type = champion_type(5, "Duelist", [51, 52])
+    knowledge.raw["champion_types"].append(duelist_type)
+    knowledge.types[5] = duelist_type
+    state = json.loads(json.dumps(STATE))
+    state["champions"].append(champion("5", 5, "Duelist", 170))
+    sim = battle_sim.Simulator(knowledge, state)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    fighters = sim.fresh_copy(sim.team_fighters([{"champion": "Duelist"}, {"champion": "Tank"}])
+                              + [sim.boss_fighter(stage, None) for _ in range(bosses)])
+    for number, boss in enumerate(fighters[2:], start=1):
+        boss.name = "Demon Lord" if number == 1 else f"Demon Lord {number}"
+    battle = battle_sim.Battle(sim, fighters, 1, record=False)
+    battle.rng.random = Rolls(rolls)
+    battle.turn_owner = fighters[-1]
+    return battle, {f.name: f for f in fighters}
+
+
+def boss_skill(*effects):
+    return battle_sim.Skill("A2", "Boss Skill", 0, 0, 0, "AliveEnemies", list(effects))
+
+
+def aoe(hits=1, effect_id=9902):
+    return {**effect("Damage", "AllEnemies", "1*ATK", count=hits), "id": effect_id}
+
+
+def counters(notes):
+    return [note for note in notes if note.endswith("counterattacks")]
+
+
+def test_a_counterattack_is_the_a1_on_the_attacker_once_its_skill_is_over(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1], bosses=2)
+    attacker, other = fighters["Demon Lord 2"], fighters["Demon Lord"]
+    battle.use_skill(attacker, boss_skill(aoe()), notes := [])
+    assert counters(notes) == ["Duelist counterattacks"]
+    # After every hit of the boss's skill, the Tank's (hit after the Duelist) included.
+    assert notes.index("Duelist counterattacks") > max(i for i, note in enumerate(notes) if note.startswith("hits Tank"))
+    # Its A1 lands on the one who attacked, with the A1's debuff, not on the first enemy alive.
+    assert fighters["Duelist"].damage_dealt > 0
+    assert [s.name for s in attacker.statuses] == ["DecreaseDefence60"] and other.statuses == []
+
+
+def test_each_hit_rolls_until_one_counter_is_booked(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.9, 0.1, 0.2, 0.3])
+    battle.use_skill(fighters["Demon Lord"], boss_skill(aoe(hits=4)), notes := [])
+    # The first hit's roll failed, the second's passed: one counter, and the last two hits rolled nothing.
+    assert counters(notes) == ["Duelist counterattacks"]
+    assert battle.rng.random.taken == [0.9, 0.1]
+    # Once booked, the effect stops before its condition and use count too.
+    assert battle.effect_uses[("team", 5201)] == 2
+
+
+def test_a_once_per_skill_counter_keeps_its_roll_on_each_hit_until_booked(knowledge, monkeypatch):
+    once = {**RIPOSTE, "chance": 0.5, "condition": "ownerIsRelatedEffectTarget&&canUniqueApplyForSkill"}
+    battle, fighters = counter_battle(knowledge, monkeypatch, riposte=(once,), rolls=[0.9, 0.1, 0.2])
+    battle.use_skill(fighters["Demon Lord"], boss_skill(aoe(hits=4)), notes := [])
+    assert counters(notes) == ["Duelist counterattacks"]
+    assert battle.rng.random.taken == [0.9, 0.1]
+
+
+def test_a_failed_roll_on_every_hit_means_no_counter(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.9, 0.5])
+    battle.use_skill(fighters["Demon Lord"], boss_skill(aoe(hits=2)), notes := [])
+    assert counters(notes) == [] and fighters["Duelist"].damage_dealt == 0
+
+
+def test_a_stunned_or_dead_champion_does_not_counter(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1])
+    duelist, boss = fighters["Duelist"], fighters["Demon Lord"]
+    stun = {**effect("ApplyDebuff", "RelationTarget", statuses=[("Stun", 1)]), "id": 9903}
+    battle.use_skill(boss, battle_sim.Skill("A1", "Stunning Hit", 0, 0, 0, "AliveEnemies",
+                                            [{**effect("Damage", multiplier="1*ATK"), "id": 9904}, stun]), notes := [])
+    assert duelist.has("Stun") and counters(notes) == [] and duelist.damage_dealt == 0
+    # The first of two hits books the counter; the second kills the Duelist before the skill is over.
+    duelist.statuses, before = [], duelist.hp
+    battle.use_skill(boss, boss_skill(aoe()), [])
+    duelist.hp = (before - duelist.hp) * 1.5
+    battle.rng.random = Rolls([0.1])
+    battle.use_skill(boss, boss_skill(aoe(hits=2)), notes := [])
+    assert battle.rng.random.taken == [0.1]
+    assert not duelist.alive and counters(notes) == [] and duelist.damage_dealt == 0
+
+
+def test_a_counter_takes_no_turn(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1])
+    duelist = fighters["Duelist"]
+    duelist.stamina, duelist.cooldowns = 400, {"A1": 0}
+    battle.use_skill(fighters["Demon Lord"], boss_skill(aoe()), notes := [])
+    assert counters(notes) == ["Duelist counterattacks"]
+    assert (duelist.turns_taken, duelist.stamina, duelist.cooldowns) == (0, 400, {"A1": 0})
+
+
+def test_a_counter_grants_nothing_that_asks_for_its_owners_turn(knowledge, monkeypatch):
+    extra = {**effect("ExtraTurn", "Producer", condition="isOwnersTurn"), "id": 5103}
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1],
+                                      strike=[{**effect("Damage", multiplier="1*ATK"), "id": 5101}, extra])
+    battle.use_skill(fighters["Demon Lord"], boss_skill(aoe()), notes := [])
+    assert counters(notes) == ["Duelist counterattacks"] and battle.extra_turns == []
+
+
+def test_a_counters_own_hit_takes_the_counterattack_modifier(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1])
+    duelist, boss = fighters["Duelist"], fighters["Demon Lord"]
+    battle.turn_owner = duelist
+    battle.use_skill(duelist, duelist.skills[0], [])
+    on_turn, duelist.damage_dealt, boss.statuses = duelist.damage_dealt, 0.0, []
+    battle.turn_owner = boss
+    battle.use_skill(boss, boss_skill(aoe()), notes := [])
+    assert counters(notes) == ["Duelist counterattacks"]
+    assert duelist.damage_dealt == pytest.approx(on_turn * 0.75)
+
+
+def test_a_counters_debuff_on_the_boss_skips_the_bosses_countdown(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1])
+    boss = fighters["Demon Lord"]
+    battle.use_skill(boss, boss_skill(aoe()), [])
+    battle.end_turn(boss)
+    assert [(s.name, s.turns) for s in boss.statuses] == [("DecreaseDefence60", 2)]
+    # One with a turn left, refreshed by a counter, also keeps both turns (recorded: 1 before, 2 after).
+    boss.statuses[0].turns = 1
+    battle.rng.random = Rolls([0.1])
+    battle.use_skill(boss, boss_skill(aoe()), [])
+    battle.end_turn(boss)
+    assert [(s.name, s.turns) for s in boss.statuses] == [("DecreaseDefence60", 2)]
+    battle.end_turn(boss)
+    assert [(s.name, s.turns) for s in boss.statuses] == [("DecreaseDefence60", 1)]
+
+
+def test_a_counterattack_sets_off_no_counterattack(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1, 0.1])
+    boss = fighters["Demon Lord"]
+    # A boss counter whose condition doesn't rule out answering a counterattack.
+    boss.passives.append({**RIPOSTE, "chance": None, "condition": "ownerIsRelatedEffectTarget", "id": 9905})
+    battle.use_skill(boss, boss_skill(aoe()), notes := [])
+    assert counters(notes) == ["Duelist counterattacks"]
+
+
+def test_counterattack_names_in_formulas(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch)
+    duelist, boss = fighters["Duelist"], fighters["Demon Lord"]
+    hit_on_duelist = battle_sim.SkillContext(duelist, battle_sim.Skill("P", "passive", 0, 0, 0, None, []), boss,
+                                             passive=True, owner_produces=False, related_effect=aoe())
+    resolver = battle_sim.Resolver(battle, duelist, boss, hit_on_duelist)
+    names = ("isAlreadyCounterattack", "relatedEffectIsInCounterattack", "skillCausedByEffect")
+    assert [resolver.value(name) for name in names] == [0.0, 0.0, 0.0]
+    battle.countering = duelist
+    assert [resolver.value(name) for name in names] == [1.0, 1.0, 1.0]
+    assert formula.run("relatedSkillSource == Hero_Skill", resolver) == 1.0
+    # With no hit that set it off, the skill's source isn't known.
+    with pytest.raises(formula.Unsupported):
+        battle_sim.Resolver(battle, duelist, None, battle_sim.SkillContext(duelist, duelist.skills[0], None)).value(
+            "relatedSkillSource")
+
+
+def test_the_counterattack_buff_counters_each_hit_from_an_enemy_skill(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, riposte=(), status_types=COUNTER_STATUS_TYPES)
+    tank, boss = fighters["Tank"], fighters["Demon Lord"]
+    tank.statuses.append(battle_sim.Status("Counterattack", 2, tank, True))
+    battle.use_skill(boss, boss_skill(aoe()), notes := [])
+    # No roll: the buff always answers. The Duelist, without it or Riposte, doesn't.
+    assert counters(notes) == ["Tank counterattacks"] and tank.damage_dealt > 0 and fighters["Duelist"].damage_dealt == 0
+
+
+def test_a_counterattack_passive_is_no_longer_listed_as_not_simulated(knowledge, monkeypatch):
+    battle, _ = counter_battle(knowledge, monkeypatch)
+    assert not any("PassiveCounterattack" in item for item in battle.sim.missing.get("Duelist", ()))
+
+
+def test_a_counters_passive_hit_takes_no_counterattack_modifier(knowledge, monkeypatch):
+    warmaster = {**effect("Damage", "RelationTarget", "1000", condition="isOwnerProduceRelatedEffect"), "id": 5202,
+                 "passive": True, "damage_params": {"is_fixed": True},
+                 "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterDamageDealt"]}}
+    battle, fighters = counter_battle(knowledge, monkeypatch, riposte=(RIPOSTE, warmaster), rolls=[0.1])
+    duelist, boss = fighters["Duelist"], fighters["Demon Lord"]
+    battle.turn_owner = duelist
+    battle.use_skill(duelist, duelist.skills[0], on_turn := [])
+    boss.statuses, battle.turn_owner = [], boss
+    battle.use_skill(boss, boss_skill(aoe()), notes := [])
+    passive_hits = [note for note in on_turn + notes if note.startswith("Riposte [P] Demon Lord")]
+    assert counters(notes) == ["Duelist counterattacks"] and len(passive_hits) == 2
+    assert passive_hits[0] == passive_hits[1]
+
+
+def test_counters_wait_for_the_skill_that_activated_another(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1])
+    boss = fighters["Demon Lord"]
+    boss.skills.append(battle_sim.Skill("A3", "Second Wave", 0, 0, 0, "AliveEnemies", [aoe(effect_id=9906)]))
+    activate = {**effect("ActivateSkill", "Producer"), "id": 9907, "activated_skill": "Second Wave"}
+    battle.use_skill(boss, boss_skill(activate, aoe()), notes := [])
+    # The activated skill's hit books the counter; it waits for the outer skill's own hit on the Tank after it.
+    tank_hits = [i for i, note in enumerate(notes) if note.startswith("hits Tank")]
+    assert len(tank_hits) == 2 and counters(notes) == ["Duelist counterattacks"]
+    assert notes.index("Duelist counterattacks") > tank_hits[1]
+
+
+def test_status_damage_after_the_attackers_skill_comes_before_the_counter(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1], status_types=FIRE_MARK_TYPES)
+    duelist, boss = fighters["Duelist"], fighters["Demon Lord"]
+    boss.statuses.append(battle_sim.Status("FireMark", 2, duelist, False))
+    battle.use_skill(boss, boss_skill(aoe()), notes := [])
+    fire_mark = [i for i, note in enumerate(notes) if note.startswith("FireMark")]
+    assert fire_mark and counters(notes) == ["Duelist counterattacks"]
+    assert max(fire_mark) < notes.index("Duelist counterattacks")
+
+
+@pytest.mark.parametrize("share, rolled", [(0.24, []), (0.26, [0.1])])
+def test_a_retribution_counter_rolls_only_on_a_hit_of_a_quarter_of_max_hp(knowledge, monkeypatch, share, rolled):
+    retribution = {**RIPOSTE, "chance": 0.5,
+                   "condition": "ownerIsRelatedEffectTarget&&!relationProducerIsAlly&&DEALT_DMG>=0.25*HP&&"
+                                "!isAlreadyCounterattack",
+                   "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterEffectProcessedOnTarget"]}}
+    battle, fighters = counter_battle(knowledge, monkeypatch, riposte=(retribution,), rolls=[0.1])
+    duelist, boss = fighters["Duelist"], fighters["Demon Lord"]
+    duelist.stats["health"] = duelist.hp = 10 ** 9  # the probe hit is far under a quarter
+    battle.use_skill(boss, boss_skill(aoe()), [])
+    taken = 10 ** 9 - duelist.hp
+    duelist.stats["health"] = duelist.hp = taken / share
+    battle.use_skill(boss, boss_skill(aoe()), notes := [])
+    assert battle.rng.random.taken == rolled
+    assert counters(notes) == (["Duelist counterattacks"] if rolled else [])
+
+
+def test_an_attacker_killed_by_a_reflect_during_its_skill_draws_no_counter(knowledge, monkeypatch):
+    thorns = {**effect("PassiveReflectDamage", "RelationProducer", "1000", condition="ownerIsRelatedEffectTarget"),
+              "id": 5203, "passive": True, "damage_params": REFLECT_PARAMS,
+              "relation": {"effect_id": None, "kinds": ["Damage"], "phases": ["AfterDamageDealt"]}}
+    battle, fighters = counter_battle(knowledge, monkeypatch, riposte=(RIPOSTE, thorns), rolls=[0.1])
+    boss = fighters["Demon Lord"]
+    boss.is_boss, boss.hp = False, 1.0
+    battle.use_skill(boss, boss_skill(aoe()), notes := [])
+    assert not boss.alive and counters(notes) == [] and fighters["Duelist"].damage_dealt > 0
+
+
+def test_the_skill_source_is_unknown_for_a_passives_own_effect(knowledge, monkeypatch):
+    battle, fighters = counter_battle(knowledge, monkeypatch)
+    duelist, boss = fighters["Duelist"], fighters["Demon Lord"]
+    reflect = {**effect("PassiveReflectDamage", "RelationProducer", "1000"), "id": 92, "passive": True}
+    follow_up = battle_sim.SkillContext(duelist, battle_sim.Skill("P", "passive", 0, 0, 0, None, []), boss,
+                                        passive=True, related_effect=reflect)
+    with pytest.raises(formula.Unsupported):
+        battle_sim.Resolver(battle, duelist, boss, follow_up).value("relatedSkillSource")
+
+
+@pytest.mark.parametrize("unique", ["canUniqueApplyForTurn", "canUniqueApplyForTargetCurrentTurn"])
+def test_a_once_per_turn_counter_rolls_no_more_that_turn_once_booked(knowledge, monkeypatch, unique):
+    once = {**RIPOSTE, "chance": 0.5, "condition": f"ownerIsRelatedEffectTarget&&{unique}"}
+    battle, fighters = counter_battle(knowledge, monkeypatch, riposte=(once,), rolls=[0.9, 0.1, 0.1, 0.1])
+    boss = fighters["Demon Lord"]
+    battle.use_skill(boss, boss_skill(aoe(hits=2)), first := [])
+    # A second skill of the attacker in the same turn (an extra skill use): the booked counter's mark still holds.
+    battle.use_skill(boss, boss_skill(aoe(hits=2)), second := [])
+    assert counters(first) == ["Duelist counterattacks"] and counters(second) == []
+    assert battle.rng.random.taken == [0.9, 0.1]
