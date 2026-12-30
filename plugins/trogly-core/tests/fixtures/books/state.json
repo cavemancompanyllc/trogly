@@ -1,0 +1,28 @@
+{
+  "user_id": "test-user",
+  "last_updated": "2026-12-29T12:00:00Z",
+  "account": {
+    "level": 70,
+    "total_power": 1000000,
+    "resources": {"Silver": 1000000},
+    "shards": {},
+    "items": {"SkillUpgradeItemRare": 4, "SkillUpgradeItemEpic": 2, "SkillUpgradeItemLegendary": 1}
+  },
+  "champions": [
+    {"id": "1", "name": "Bladesworn", "type_id": 9010, "rarity": 4, "level": 60, "stars": 6, "locked": true,
+     "in_storage": false, "skill_levels": {"90101": 1, "90102": 2, "90103": 1}},
+    {"id": "2", "name": "Mender", "type_id": 9020, "rarity": 3, "level": 50, "stars": 5, "locked": true,
+     "in_storage": false, "skill_levels": {"90201": 3, "90202": 3}},
+    {"id": "3", "name": "Stormcaller", "type_id": 9030, "rarity": 5, "level": 60, "stars": 4, "locked": true,
+     "in_storage": true, "skill_levels": {"90301": 1}},
+    {"id": "4", "name": "Grunt", "type_id": 9040, "rarity": 1, "level": 60, "stars": 6, "locked": true,
+     "in_storage": false, "skill_levels": {"90401": 1}},
+    {"id": "5", "name": "Fodder", "type_id": 9050, "rarity": 4, "level": 1, "stars": 3, "locked": false,
+     "in_storage": false, "skill_levels": {"90501": 1}},
+    {"id": "6", "name": "Twinform", "type_id": 9060, "rarity": 6, "level": 60, "stars": 6, "locked": true,
+     "in_storage": false, "skill_levels": {"90601": 1}},
+    {"id": "7", "name": "Sidekick", "type_id": 9070, "rarity": 4, "level": 60, "stars": 6, "locked": true,
+     "in_storage": false, "skill_levels": {"90701": 2}}
+  ],
+  "artifacts": []
+}

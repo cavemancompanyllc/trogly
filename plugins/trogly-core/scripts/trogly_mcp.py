@@ -21,6 +21,7 @@ except ImportError:
     )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trogly_books  # noqa: E402
 import trogly_clan  # noqa: E402
 import trogly_journal  # noqa: E402
 import trogly_state  # noqa: E402
@@ -339,6 +340,47 @@ def set_journal(enabled: bool) -> dict[str, Any]:
     """Turn battle recording on or off. When off, the Agent stops writing new battle files (already recorded battles
     stay). Saved in data/config.json as journal_enabled; on by default."""
     return _answer(lambda: trogly_journal.set_journal_enabled(enabled))
+
+
+@mcp.tool()
+def skill_book_plan(refresh: bool = True, rarity: str | None = None, limit: int = 15,
+                    focus_champions: list[str] | None = None, focus_label: str | None = None) -> dict[str, Any]:
+    """Which champion skills to spend skill tomes on, whether to spend them now or hold for an event, and what it
+    takes to fully book champions picked for a boss.
+
+    refresh on reads the account (tome stock, skill levels) and this week's events, tournaments, and Clan vs Clan from
+    the running game first; off uses the last saved reads. A read that fails becomes a line in `warnings` and the
+    advice still comes back from the saved reads. Returns tome stock per rarity (null when unknown), tomes needed to
+    max the considered champions, `recommendations` (books for champions in use: in a saved team, fought in the last
+    30 days, or locked at level 60), `later` (the other Rare+ champions not in storage), each row with champion,
+    champion level and stars, skill, level, max level, the next book's bonus, the tome, score and reason; `timing`:
+    spend_now (a live event, tournament, or CvC pays for skill-ups), hold (one is scheduled ahead), no_event (nothing
+    known pays), or unknown (no event read); `priorities` (the player's open goals, first = main focus, each with the
+    place it names); and `stuck` (boss and dungeon encounters with repeated recent losses and no win since, arena left
+    out, with a readable stage `label` and `priority` = the matching goal's 0-based index; say goal #1 for index 0).
+    Rows for a champion owned more than once carry a `copy` hint. rarity limits the picks to one tome rarity (Rare,
+    Epic, Legendary, Mythical); limit caps each list.
+
+    Two-call workflow for a boss the player is stuck on or wants to beat: call once without focus. Then find owned
+    champions whose kits answer that boss with trogly-knowledge team_candidates with min_stars 1 (so low-star,
+    unbuilt champions show up; for Doom Tower, doom_tower_status first for the floor's stage), and call again with
+    refresh false (the reads are fresh), focus_champions (names or ids) and focus_label (the boss or place, e.g.
+    "Doom Tower"). `focus` then lists, easiest first, what each champion needs: rank-ups to 6 stars, levels to 60,
+    awakening level, books per skill with every remaining bonus, total tomes vs tomes owned; `focus_totals` adds the
+    tomes the whole set needs per rarity against stock, and each row's `set_affordable` says whether the whole set of
+    its rarity fits; `focus_priority` says whether that boss is one of the player's open goals. Quote the tool's
+    notes and scoring; the weights are Trogly heuristics, not game numbers.
+    """
+
+    def plan() -> dict[str, Any]:
+        warnings = (trogly_books.refresh_reads(trogly_state.configured_agent_path, trogly_state.refresh_account)
+                    if refresh else [])
+        result = trogly_books.advise(rarity=rarity, limit=limit, focus_champions=focus_champions,
+                                     focus_label=focus_label)
+        result["warnings"] = warnings
+        return result
+
+    return _answer(plan)
 
 
 if __name__ == "__main__":

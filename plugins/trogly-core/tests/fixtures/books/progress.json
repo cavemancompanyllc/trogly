@@ -1,0 +1,33 @@
+{
+  "contract": "trogly.progress/1",
+  "read_at": "2026-12-29T11:00:00Z",
+  "quests": [],
+  "events": [
+    {"id": 101, "kind": "tournament", "type": "Hero", "name": "Champion Develop (4d)", "status": "running",
+     "start": "2026-12-28T09:00:00Z", "end": "2027-01-01T09:00:00Z",
+     "rules": [
+       {"action": "Hero_LevelUp", "points": 8, "when": {"hero": {"stars": 6}}},
+       {"action": "Hero_SkillLevelUp", "points": 25, "when": {"black_market_item": {"black_market_item_id": 5001}}},
+       {"action": "Hero_SkillLevelUp", "points": 75, "when": {"black_market_item": {"black_market_item_id": 5002}}},
+       {"action": "Hero_SkillLevelUp", "points": 200, "when": {"black_market_item": {"black_market_item_id": 5003}}},
+       {"action": "Hero_SkillLevelUp", "points": 500, "when": {"black_market_item": {"black_market_item_id": 5004}}}
+     ],
+     "reward_tiers": []},
+    {"id": 102, "kind": "tournament", "type": "Hero", "name": "Champion Develop (old)", "status": "running",
+     "start": "2026-12-20T09:00:00Z", "end": "2026-12-24T09:00:00Z",
+     "rules": [
+       {"action": "Hero_SkillLevelUp", "points": 25, "when": {"black_market_item": {"black_market_item_id": 5001}}}
+     ],
+     "reward_tiers": []},
+    {"id": 103, "kind": "event", "type": "PointBased", "name": "Upgrade Artifacts (3d)", "status": "running",
+     "start": "2026-12-28T09:00:00Z", "end": "2026-12-31T09:00:00Z",
+     "rules": [{"action": "Artifact_Upgrade", "points": 1, "when": {"artifact": {"rank": 1, "level": 4}}}],
+     "reward_tiers": []},
+    {"id": 104, "kind": "tournament", "type": "Hero", "name": "Champion Develop (next)", "status": "upcoming",
+     "start": "2027-01-05T09:00:00Z", "end": "2027-01-09T09:00:00Z",
+     "rules": [
+       {"action": "Hero_SkillLevelUp", "points": 75, "when": {"black_market_item": {"black_market_item_id": 5002}}}
+     ],
+     "reward_tiers": []}
+  ]
+}

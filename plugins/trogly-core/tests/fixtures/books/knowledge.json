@@ -1,0 +1,46 @@
+{
+  "exported_at": "2026-12-18T19:33:59Z",
+  "owned_type_ids": [9010, 9020, 9030, 9040, 9050, 9060, 9070],
+  "champion_types": [
+    {"type_id": 9010, "name": "Bladesworn", "rarity": "Epic", "skill_ids": [90101, 90102, 90103]},
+    {"type_id": 9020, "name": "Mender", "rarity": "Rare", "skill_ids": [90201, 90202]},
+    {"type_id": 9030, "name": "Stormcaller", "rarity": "Legendary", "skill_ids": [90301]},
+    {"type_id": 9040, "name": "Grunt", "rarity": "Common", "skill_ids": [90401]},
+    {"type_id": 9050, "name": "Fodder", "rarity": "Epic", "skill_ids": [90501]},
+    {"type_id": 9060, "name": "Twinform", "rarity": "Mythical", "skill_ids": [90601]},
+    {"type_id": 9070, "name": "Sidekick", "rarity": "Epic", "skill_ids": [90701]}
+  ],
+  "skills": {
+    "90101": {"name": "Slash", "cooldown": 0, "level_bonuses": [
+      {"type": "Damage", "value": 0.05}, {"type": "Damage", "value": 0.05}, {"type": "EffectChance", "value": 0.1}]},
+    "90102": {"name": "Whirlwind", "cooldown": 4, "level_bonuses": [
+      {"type": "Damage", "value": 0.1}, {"type": "Cooldown", "value": 1}]},
+    "90103": {"name": "Iron Will", "cooldown": 0, "level_bonuses": []},
+    "90201": {"name": "Mend", "cooldown": 3, "level_bonuses": [
+      {"type": "Heal", "value": 0.1}, {"type": "Heal", "value": 0.1}, {"type": "Heal", "value": 0.1}]},
+    "90202": {"name": "Ward", "cooldown": 4, "level_bonuses": [
+      {"type": "Shield", "value": 0.1}, {"type": "Cooldown", "value": 1}]},
+    "90301": {"name": "Thunder", "cooldown": 5, "level_bonuses": [
+      {"type": "Cooldown", "value": 1}, {"type": "Damage", "value": 0.1}]},
+    "90401": {"name": "Club", "cooldown": 0, "level_bonuses": [{"type": "Damage", "value": 0.05}]},
+    "90501": {"name": "Poke", "cooldown": 0, "level_bonuses": [
+      {"type": "Damage", "value": 0.05}, {"type": "Damage", "value": 0.05}]},
+    "90601": {"name": "Shift", "cooldown": 4, "level_bonuses": [
+      {"type": "EffectChance", "value": 0.1}, {"type": "Cooldown", "value": 1}]},
+    "90701": {"name": "Jab", "cooldown": 5, "level_bonuses": [
+      {"type": "Damage", "value": 0.05}, {"type": "Cooldown", "value": 1}, {"type": "Cooldown", "value": 1},
+      {"type": "Damage", "value": 0.05}]}
+  },
+  "regions": [
+    {"id": 301, "code": "Arena", "name": "BronzeArena", "area": "Arena",
+     "difficulties": {"None": [{"id": 3019002, "number": 2}]}},
+    {"id": 1402, "code": "DoomTower2", "name": "DoomTower2", "area": "DoomTower",
+     "difficulties": {"Hard": [{"id": 6022010, "number": 10}]}},
+    {"id": 205, "code": "DragonsLair", "name": "Dragons Lair", "area": "Dungeon",
+     "difficulties": {"Normal": [{"id": 2050025, "number": 25}]}},
+    {"id": 1001, "code": "CursedCityDistrict1", "name": "CursedCityDistrict1", "area": "CursedCity",
+     "difficulties": {"Hard": [{"id": 10012005, "number": 5}]}},
+    {"id": 1005, "code": "CursedCityMainBoss", "name": "CursedCityMainBoss", "area": "CursedCity",
+     "difficulties": {"None": [{"id": 10050001, "number": 1}]}}
+  ]
+}
