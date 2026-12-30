@@ -317,8 +317,42 @@ def test_a_flagged_boss_keeps_its_stats_and_outranks_higher_level_adds(setup):
     assert guardian["RES"] == 120 and "unknown" not in guardian
 
 
-def test_the_export_boss_rule_matches_the_agent():
-    # EnemyStatsCalculator.ModifiersFor: flagged, or alone in its wave on a stage with a boss.
+def marked(stage, applied):
+    """A copy of `stage` as a newer export writes it: each enemy with `boss_modifiers_applied`, true at `applied`."""
+    copy = json.loads(json.dumps(stage))
+    for i, e in enumerate(copy["enemies"]):
+        e["boss_modifiers_applied"] = i in applied
+    return copy
+
+
+def test_a_newer_export_marks_the_boss_that_took_its_modifiers_and_its_stats_are_real():
+    # Void Keep 4 from a newer export: the unflagged guardian shares its wave and took the boss-only RES and ACC, so its
+    # stats are the export's own, with no unknown and no lower bound.
+    stage = marked(KEEP_4, {1})
+    stage["enemies"][1]["stats"].update({"resistance": 65, "accuracy": 90})
+    assert knowledge_tools.export_treats_as_boss(stage, 1) is True
+    guardian, add, other_add = enemies_of(knowledge_tools.stage_enemy_stats(stage), 3)
+    assert (guardian["boss"], add["boss"], other_add["boss"]) == (True, False, False)
+    assert (guardian["RES"], guardian["ACC"]) == (65, 90)
+    assert "unknown" not in guardian and "RES_at_least" not in guardian
+    assert not any("unknown" in w for w in knowledge_tools.stage_enemy_stats(stage)["enemy_stats"])
+
+
+def test_the_marker_wins_over_the_older_rule():
+    # The boss alone in its wave would count as treated under the older rule; a marker saying no means the stats lack
+    # the boss-only modifiers, so they are unknown.
+    stage = marked(FLOOR_80, set())
+    assert knowledge_tools.export_treats_as_boss(stage, 3) is False
+    kuldath = enemies_of(knowledge_tools.stage_enemy_stats(stage), 3)[0]
+    assert kuldath["boss"] is True and kuldath["RES"] is None and kuldath["RES_at_least"] == 370
+    assert set(kuldath["unknown"]) == {"HP", "SPD", "RES", "ACC"}
+    # And an add the marker names is treated even though the older rule would not.
+    assert knowledge_tools.export_treats_as_boss(marked(KEEP_4, {2}), 2) is True
+
+
+def test_an_older_export_without_the_marker_uses_the_older_agent_rule():
+    # Older EnemyStatsCalculator.ModifiersFor: flagged, or alone in its wave on a stage with a boss.
+    assert all("boss_modifiers_applied" not in e for s in (FLOOR_80, KEEP_5, KEEP_4, ZERO_RES) for e in s["enemies"])
     assert knowledge_tools.export_treats_as_boss(FLOOR_80, 3) is True
     assert knowledge_tools.export_treats_as_boss(KEEP_5, 0) is True
     assert knowledge_tools.export_treats_as_boss(KEEP_4, 1) is False

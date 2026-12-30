@@ -114,8 +114,9 @@ def status_name(code: str) -> str:
 
 
 def stage_boss_type_ids(stage: dict[str, Any]) -> set[int]:
-    """Type ids of a stage's boss: the enemies the game flags, else on a boss stage the strongest enemy of the last wave
-    (the game doesn't always flag the boss slot)."""
+    """Type ids of a stage's boss: the enemies the game flags, else on a boss stage the highest-level enemy of the last
+    wave (the game doesn't always flag the boss slot), the first of equal levels in the export's order (by wave, then
+    slot), as in `stage_boss_indices`."""
     enemies = stage["enemies"]
     boss_ids = {e["type_id"] for e in enemies if e["is_boss"]}
     if stage["has_boss"] and not boss_ids and enemies:
@@ -134,15 +135,20 @@ SLOT_BONUS_NOTE = ("this slot has its own stat changes (slot_bonus); how they co
 ENEMY_STATS_NOTE = (
     "Enemy stats are Trogly's calculation from the game's data at each enemy's level, with the stage modifiers. A null "
     "stat is unknown, never zero: unknown or stats_unknown says why. RES_at_least is a lower bound for a boss whose "
-    "flat boss-only RES modifier the export left out. A wave's max_RES, min_RES and max_SPD are null when any enemy "
-    "in it has that stat unknown; known_max_RES, known_min_RES and known_max_SPD cover only the enemies whose stat is "
-    "known. Not every stage has been checked against a real battle, and RES and ACC never have.")
+    "flat boss-only RES modifier the export left out (older exports left out the boss-only modifiers of a boss that "
+    "shares its wave; refresh_knowledge with a current Agent fixes that). A wave's max_RES, min_RES and max_SPD are "
+    "null when any enemy in it has that stat unknown; known_max_RES, known_min_RES and known_max_SPD cover only the "
+    "enemies whose stat is known. Not every stage has been checked against a real battle, and RES and ACC never have.")
 ESTIMATE_MARK = " - slot_bonus estimate"
 
 
 def stage_boss_indices(stage: dict[str, Any]) -> set[int]:
     """Positions in `stage["enemies"]` of the boss, by the same rule as `stage_boss_type_ids` but per enemy, so a boss
-    type that also appears in an earlier wave at another level counts only where it is the boss."""
+    type that also appears in an earlier wave at another level counts only where it is the boss.
+
+    The rule is the Agent's (EnemyStatsCalculator.IsBoss): every enemy the game flags; if the stage flags none and has a
+    boss, the highest-level enemy of the last wave. Among equal levels the Agent takes the lowest slot; the export lists
+    enemies by wave, then slot, so here the first of them in list order (what `max` returns) is the same enemy."""
     enemies = stage["enemies"]
     flagged = {i for i, e in enumerate(enemies) if e["is_boss"]}
     if flagged or not stage["has_boss"] or not enemies:
@@ -152,9 +158,13 @@ def stage_boss_indices(stage: dict[str, Any]) -> set[int]:
 
 
 def export_treats_as_boss(stage: dict[str, Any], index: int) -> bool:
-    """Whether the Agent's export applied boss-only modifiers to this enemy: the game flags it, or the stage has a boss
-    and the enemy is alone in its wave (EnemyStatsCalculator.ModifiersFor)."""
+    """Whether the Agent's export applied the stage's boss-only modifiers to this enemy. A newer export says so in the
+    enemy's `boss_modifiers_applied`, written by the same rule as `stage_boss_indices`. An older one has no such field;
+    its rule was: the game flags the enemy, or the stage has a boss and the enemy is alone in its wave, which missed a
+    boss sharing its wave with adds."""
     enemy = stage["enemies"][index]
+    if "boss_modifiers_applied" in enemy:
+        return bool(enemy["boss_modifiers_applied"])
     alone = sum(1 for e in stage["enemies"] if e["wave"] == enemy["wave"]) == 1
     return bool(enemy["is_boss"]) or (bool(stage["has_boss"]) and alone)
 
