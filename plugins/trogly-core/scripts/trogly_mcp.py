@@ -21,6 +21,7 @@ except ImportError:
     )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trogly_clan  # noqa: E402
 import trogly_journal  # noqa: E402
 import trogly_state  # noqa: E402
 from trogly_db import Ledger, with_ledger  # noqa: E402
@@ -303,6 +304,34 @@ def record_battle(
     """
     return _answer(lambda: with_ledger(lambda ledger: ledger.record_battle(
         encounter, result or None, notes, started_at, duration_seconds or None, rounds or None, opponent)))
+
+
+@mcp.tool()
+def clan_quest_plan(refresh: bool = True, difficulties: list[str] | None = None) -> dict[str, Any]:
+    """Which clan quests to take this week: doable quests whose runs also count toward other goals.
+
+    Reads this week's clan quest pool from the running game (refresh off: the last saved read), then checks each
+    quest against the account (roster, artifacts, resources, shards), the battle journal (Clan Boss, Chimera, and
+    Hydra difficulty and boss turns survived, dungeon stages won, what the player fights every week), the knowledge
+    export (stages, champion skills), and the same read's daily quests, events, tournaments, and Clan vs Clan.
+    Returns a recommended set (up to the weekly limit minus quests already taken) chosen so one run serves several
+    goals, set_why (which runs serve which goals, with event and tournament dates), runners-up, and excluded quests
+    with why. Each quest has its bonuses (what else the same actions advance), reward, cost per resource (unknown
+    amounts say why; never fill them in yourself), and feasibility with evidence. difficulties limits the picks to
+    those tiers as the quest read names them (Basic, Normal, Hard). Quote the tool's notes, such as an assumed weekly
+    limit or missing rewards.
+    """
+
+    def run(ledger: Ledger, state: AccountState) -> dict[str, Any]:
+        progress, warnings = trogly_clan.read_progress(trogly_state.configured_agent_path(), refresh)
+        try:
+            ledger.import_journal()
+        except Exception as error:  # a journal problem must not stop the plan; it only weakens the evidence
+            warnings.append(f"Could not import new battles ({error}); using the battles already in the journal.")
+        return trogly_clan.plan(progress, state, trogly_clan.load_battles(ledger.connection),
+                                trogly_clan.load_knowledge(), warnings=warnings, difficulties=difficulties)
+
+    return _with_state(run)
 
 
 @mcp.tool()

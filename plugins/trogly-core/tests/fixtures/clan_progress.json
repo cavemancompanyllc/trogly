@@ -1,0 +1,747 @@
+{
+ "contract": "trogly.progress/1",
+ "read_at": "2026-12-30T00:00:00Z",
+ "note": "Trimmed test fixture from a real --read-progress output; one quest made available and taken_this_week cut to one for tests.",
+ "quests": [
+  {
+   "prototype_id": 5362004,
+   "group": "advanced_daily",
+   "state": "in_progress",
+   "name": "Play 5 times in Arena 3x3",
+   "progress": [
+    {
+     "kind": "resource_spent",
+     "done": false,
+     "required": 5,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 5363000,
+   "group": "advanced_daily",
+   "state": "in_progress",
+   "name": "Survive for more than 20 turns in a CB battle",
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 1,
+     "collected": 0,
+     "filters": {
+      "area": "AllianceBoss"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 110100,
+   "group": "daily",
+   "state": "in_progress",
+   "name": "Fight on Arena 5 times",
+   "progress": [
+    {
+     "kind": "periodic",
+     "done": false,
+     "required": 5,
+     "collected": 0,
+     "filters": {
+      "counts": "FightInArenaBattles"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 110202,
+   "group": "daily",
+   "state": "completed",
+   "name": "Use 50 Energy",
+   "progress": [
+    {
+     "kind": "periodic",
+     "done": true,
+     "required": 50,
+     "collected": 50,
+     "filters": {
+      "counts": "UseEnergy"
+     }
+    }
+   ]
+  }
+ ],
+ "clan_quests_refresh": "2027-01-05T08:00:00Z",
+ "clan": {
+  "weekly_limit": 3,
+  "taken_this_week": [
+   7363039
+  ],
+  "clan_level": 17,
+  "allowed_difficulties": [
+   "Basic",
+   "Normal",
+   "Hard"
+  ],
+  "completed_quests": 18,
+  "weekly_goal": {
+   "quests": 30,
+   "clan_experience": 500
+  }
+ },
+ "clan_quests": [
+  {
+   "prototype_id": 7361009,
+   "name": "Survive for more than 20 turns in a CB Easy+ battle",
+   "text": "Survive for more than 20 turns in a CB Easy+ battle",
+   "difficulty": "Basic",
+   "state": "taken",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 1,
+     "collected": 0,
+     "filters": {
+      "area": "AllianceBoss"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361033,
+   "name": "Survive for more than 35 turns in Chimera Normal+",
+   "text": "Survive for more than 35 turns in Chimera Normal+",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "required_level": 33,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 1,
+     "collected": 0,
+     "filters": {
+      "area": "Chimera"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361026,
+   "name": "Rank up 3 Rare+ heroes to 5*",
+   "text": "Rank up 3 Rare+ heroes to 5*",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "hero",
+     "done": false,
+     "required": 3,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361025,
+   "name": "Fully Skill up all skills for 1 Rare hero",
+   "text": "Fully Skill up all skills for 1 Rare hero",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "hero",
+     "done": false,
+     "required": 1,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361021,
+   "name": "Battle Spider region to get 5*+ artifacts 10 times",
+   "text": "Battle Spider region to get 5*+ artifacts 10 times",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 10,
+     "collected": 0,
+     "filters": {
+      "region": "SpiderCave"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361002,
+   "name": "Place 20 increase speed buffs in the Arena",
+   "text": "Place 20 increase speed buffs in the Arena",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 20,
+     "collected": 0,
+     "filters": {
+      "area": "Arena"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361028,
+   "name": "Collect 500000 silver from artifacts selling",
+   "text": "Collect 500000 silver from artifacts selling",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "action",
+     "done": false,
+     "required": 500000,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361013,
+   "name": "Craft 5 Rare+ items from Set#39-44",
+   "text": "Craft 5 Rare+ items from Set#39-44",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "required_level": 40,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "forge",
+     "done": false,
+     "required": 5,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361006,
+   "name": "Use 10 power up items 3*+ with {0} substat",
+   "text": "Use 10 power up items 3*+ with ATK substat",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "power_up",
+     "done": false,
+     "required": 10,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361010,
+   "name": "Survive for more than 20 turns in a CB Normal+ battle",
+   "text": "Survive for more than 20 turns in a CB Normal+ battle",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 1,
+     "collected": 0,
+     "filters": {
+      "area": "AllianceBoss"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7361020,
+   "name": "Battle on {0} region to get 5*+ artifacts 10 times",
+   "text": "Battle on Dragon's Lair region to get 5*+ artifacts 10 times",
+   "difficulty": "Basic",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 100
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 10,
+     "collected": 0,
+     "filters": {
+      "region": "DragonsLair"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362040,
+   "name": "Use 18 heroes of 60 lvl in hydra battles",
+   "text": "Use 18 heroes of 60 lvl in hydra battles",
+   "difficulty": "Normal",
+   "state": "available",
+   "mine": false,
+   "required_level": 45,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 18,
+     "collected": 0,
+     "filters": {
+      "area": "Hydra"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362020,
+   "name": "Kill Fire golem 20+ 200 times",
+   "text": "Kill Fire golem 20+ 200 times",
+   "difficulty": "Normal",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 200,
+     "collected": 0,
+     "filters": {
+      "region": "FireGolemCave"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362033,
+   "name": "Collect 5 Epic heroes",
+   "text": "Collect 5 Epic heroes",
+   "difficulty": "Normal",
+   "state": "available",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "hero",
+     "done": false,
+     "required": 5,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362011,
+   "name": "Upgrade {0} 4*+ to level 16 3 times",
+   "text": "Upgrade Banner 4*+ to level 16 3 times",
+   "difficulty": "Normal",
+   "state": "available",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "artifact",
+     "done": false,
+     "required": 3,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362015,
+   "name": "Survive for more than 30 turns in a CB Brutal+ battle",
+   "text": "Survive for more than 30 turns in a CB Brutal+ battle",
+   "difficulty": "Normal",
+   "state": "taken",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 1,
+     "collected": 0,
+     "filters": {
+      "area": "AllianceBoss"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362008,
+   "name": "Place 100 increase speed buffs in the Arena3x3",
+   "text": "Place 100 increase speed buffs in the Arena3x3",
+   "difficulty": "Normal",
+   "state": "available",
+   "mine": false,
+   "required_level": 35,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 100,
+     "collected": 0,
+     "filters": {
+      "area": "Arena3X3"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362036,
+   "name": "Rank up Epic+ heroes {0} fraction to 6*",
+   "text": "Rank up Epic+ heroes Demonspawn fraction to 6*",
+   "difficulty": "Normal",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "hero",
+     "done": false,
+     "required": 1,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362046,
+   "name": "Complete 4 Chimera Ram challenges on Hard+ battle difficulty",
+   "text": "Complete 4 Chimera Ram challenges on Hard+ battle difficulty",
+   "difficulty": "Normal",
+   "state": "available",
+   "mine": false,
+   "required_level": 33,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 1,
+     "collected": 0,
+     "filters": {
+      "area": "Chimera"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7362006,
+   "name": "Place 100 increase attack buffs in the Arena3x3",
+   "text": "Place 100 increase attack buffs in the Arena3x3",
+   "difficulty": "Normal",
+   "state": "available",
+   "mine": false,
+   "required_level": 35,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 200
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 100,
+     "collected": 0,
+     "filters": {
+      "area": "Arena3X3"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7363036,
+   "name": "Summon 20 Rare+ heroes from Mystery shard",
+   "text": "Summon 20 Rare+ heroes from Mystery shard",
+   "difficulty": "Hard",
+   "state": "available",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 350
+    }
+   },
+   "progress": [
+    {
+     "kind": "hero",
+     "done": false,
+     "required": 20,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7363038,
+   "name": "Rank up Legendary to 6*",
+   "text": "Rank up Legendary to 6*",
+   "difficulty": "Hard",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 350
+    }
+   },
+   "progress": [
+    {
+     "kind": "hero",
+     "done": false,
+     "required": 1,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7363040,
+   "name": "Take top 3 in solo tournament",
+   "text": "Take top 3 in solo tournament",
+   "difficulty": "Hard",
+   "state": "available",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 350
+    }
+   },
+   "progress": [
+    {
+     "kind": "tournament",
+     "done": false,
+     "required": null,
+     "collected": null
+    }
+   ]
+  },
+  {
+   "prototype_id": 7363028,
+   "name": "Place 100 block revive debuffs on Ice golem 20+",
+   "text": "Place 100 block revive debuffs on Ice golem 20+",
+   "difficulty": "Hard",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 350
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 100,
+     "collected": 0,
+     "filters": {
+      "region": "IceGolemCave"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7363039,
+   "name": "Collect 5000000 silver from artifacts selling",
+   "text": "Collect 5000000 silver from artifacts selling",
+   "difficulty": "Hard",
+   "state": "taken",
+   "mine": false,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 350
+    }
+   },
+   "progress": [
+    {
+     "kind": "action",
+     "done": false,
+     "required": 5000000,
+     "collected": 0
+    }
+   ]
+  },
+  {
+   "prototype_id": 7363020,
+   "name": "Kill Dragon 20+ with all heroes {0} fraction 10 times",
+   "text": "Kill Dragon 20+ with all heroes Barbarians fraction 10 times",
+   "difficulty": "Hard",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 350
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 10,
+     "collected": 0,
+     "filters": {
+      "region": "DragonsLair"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7363034,
+   "name": "Place 10 debuffs in one time on Spider 15+ and kill him",
+   "text": "Place 10 debuffs in one time on Spider 15+ and kill him",
+   "difficulty": "Hard",
+   "state": "available",
+   "mine": false,
+   "required_level": 6,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 350
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 1,
+     "collected": 0,
+     "filters": {
+      "region": "SpiderCave"
+     }
+    }
+   ]
+  },
+  {
+   "prototype_id": 7363003,
+   "name": "Place 200 increase attack buffs in the Arena3x3",
+   "text": "Place 200 increase attack buffs in the Arena3x3",
+   "difficulty": "Hard",
+   "state": "available",
+   "mine": false,
+   "required_level": 35,
+   "reward": {
+    "resources": {
+     "AllianceCoin": 350
+    }
+   },
+   "progress": [
+    {
+     "kind": "battle",
+     "done": false,
+     "required": 200,
+     "collected": 0,
+     "filters": {
+      "area": "Arena3X3"
+     }
+    }
+   ]
+  }
+ ]
+}
