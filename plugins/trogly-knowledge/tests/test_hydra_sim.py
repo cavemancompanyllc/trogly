@@ -376,6 +376,18 @@ def test_damage_over_time_doesnt_count_as_a_hit(knowledge):
     assert battle.hit_counter(torment).value == 0
 
 
+def test_reflected_damage_doesnt_count_as_a_hit(knowledge):
+    battle, (hero, decay, torment) = wrath_battle(knowledge)
+    reflect = {**effect("PassiveReflectDamage", "RelationTarget", "DMG_MUL*0.3"), "id": 77, "passive": True,
+               "damage_params": {"hit_type": "normal", "is_fixed": True, "does_not_count_as_hit": True}}
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Reflector", 0, 0, 0, None, [reflect]), torment,
+                                      passive=True, owner_produces=False, hit_value=1000.0)
+    before = torment.hp
+    battle.reflect(reflect, context, [torment], None, [hero], [decay, torment], [])
+    assert before - torment.hp == pytest.approx(300)
+    assert battle.hit_counter(torment).value == 0
+
+
 def test_death_throes_hits_the_other_heads_and_not_the_score(knowledge):
     battle, (hero, decay, torment) = wrath_battle(knowledge)
     torment.hp = 1

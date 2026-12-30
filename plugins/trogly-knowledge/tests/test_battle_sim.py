@@ -880,3 +880,295 @@ def test_an_area_bonus_without_its_values_is_reported_not_guessed(tmp_path):
     sim = battle_sim.Simulator(knowledge, state)
     assert sim.team_fighters([{"champion": "Poisoner"}])[0].stats["speed"] == pytest.approx(200)
     assert any("predates area bonus values" in item for item in sim.missing["Area bonus"])
+
+
+# Passives set off by being hit, and a guardian that shields its allies and reflects damage (Stoneguard's shape)
+
+
+def passive(kind, target, multiplier=None, condition=None, phase="AfterDamageDealt", kinds=("Damage",), effect_id=None,
+            chance=None, statuses=(), damage_params=None, effect_no=None):
+    made = {**effect(kind, target, multiplier, statuses=statuses, chance=chance, condition=condition), "passive": True,
+            "id": effect_no, "relation": {"effect_id": effect_id, "kinds": list(kinds), "phases": [phase]}}
+    if damage_params:
+        made["damage_params"] = damage_params
+    return made
+
+
+ALLY_HIT = "relationTargetIsAlly&&!relationProducerIsAlly&&!ownerIsRelatedEffectTarget"
+OWNER_HIT = "ownerIsRelatedEffectTarget&&!relationProducerIsAlly"
+REFLECT_PARAMS = {"hit_type": "normal", "is_fixed": True, "does_not_count_as_hit": True}
+GUARD = [
+    passive("ChangeDamageMultiplier", "RelationProducer", "-0.15*DMG_MUL", ALLY_HIT, "BeforeDamageCalculated", effect_no=91),
+    passive("PassiveReflectDamage", "AllEnemies", "DMG_MUL/0.85*0.15", ALLY_HIT, damage_params=REFLECT_PARAMS, effect_no=92),
+    passive("ChangeDamageMultiplier", "RelationProducer", "-0.3*DMG_MUL", OWNER_HIT, "BeforeDamageCalculated", effect_no=93),
+    passive("PassiveReflectDamage", "AllEnemies", "DMG_MUL/0.7*0.3", OWNER_HIT, damage_params=REFLECT_PARAMS, effect_no=94),
+    passive("PassiveReflectDamage", "RelationTarget", "0.03*TRG_HP", kinds=(), effect_id=92, chance=0.3,
+            damage_params={"is_fixed": True}, effect_no=95),
+    passive("PassiveReflectDamage", "RelationTarget", "0.03*TRG_HP", kinds=(), effect_id=94, chance=0.3,
+            damage_params={"is_fixed": True}, effect_no=96),
+]
+REFLECT_CAP = passive("ChangeDamageMultiplier", "Owner", "-(DMG_MUL-75000)",
+                      "reletionEffectScalesByTargetHp&&DMG_MUL>=75000&&REL_PRODUCER_RARITY>=4", "BeforeDamageCalculated",
+                      kinds=("PassiveReflectDamage",))  # the game's cap also lists Damage; this one tells reflects apart
+BOSS_HIT = {"kind": "Damage", "target": "Target", "multiplier": "1*ATK", "id": 9901}
+
+
+def guarded_battle(knowledge, monkeypatch, team=("Tank", "Guardian"), guard=None):
+    """The team and the boss, built from the knowledge file: the Guardian has the guard passives; the boss caps reflected
+    damage that scales by its HP at 75,000. No damage roll, and rolls of 0.99 (no crits, no 30% procs)."""
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    monkeypatch.setattr(rules, "is_resisted", lambda accuracy, resistance, rng: False)
+    knowledge.raw["skills"]["41"] = skill("Smash", effects=[effect("Damage", multiplier="1*ATK")])
+    knowledge.raw["skills"]["42"] = skill("Stoneguard [P]", targets=None, effects=guard if guard is not None else GUARD,
+                                          description="If there are multiple Champions on the team with this skill, "
+                                                      "only one will activate.")
+    knowledge.raw["skills"]["908"] = skill("Reflect cap", targets=None, effects=[REFLECT_CAP])
+    guardian_type = champion_type(4, "Guardian", [41, 42], rarity="Epic")
+    knowledge.raw["champion_types"].append(guardian_type)
+    knowledge.types[4] = guardian_type
+    knowledge.types[9000]["skill_ids"] = knowledge.types[9000]["skill_ids"] + [908]
+    state = json.loads(json.dumps(STATE))
+    state["champions"].append(champion("4", 4, "Guardian", 160, health=60000))
+    sim = battle_sim.Simulator(knowledge, state)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    fighters = sim.fresh_copy(sim.team_fighters([{"champion": name} for name in team]) + [sim.boss_fighter(stage, None)])
+    battle = battle_sim.Battle(sim, fighters, 1, record=False)
+    battle.rng.random = lambda: 0.99
+    return sim, battle, {f.name: f for f in fighters}
+
+
+def boss_hits(battle, fighters, name):
+    """The boss hits one champion for a base 1,000; returns the damage that champion took and the turn's notes."""
+    boss, target = fighters["Demon Lord"], fighters[name]
+    before, notes = target.hp, []
+    battle.deal_damage(BOSS_HIT, battle_sim.SkillContext(boss, boss.skills[0], target), target, notes)
+    return before - target.hp, notes
+
+
+TANK_HIT = 1000 * rules.defence_factor(1500)
+
+
+def test_a_passive_set_off_by_a_hit_on_its_owner_lands_on_the_attacker(knowledge, monkeypatch):
+    caustic = passive("ApplyDebuff", "RelationProducer", condition=OWNER_HIT, statuses=[("ContinuousDamage5p", 2)], chance=1.0)
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[caustic])
+    boss_hits(battle, fighters, "Guardian")
+    poison = [s for s in fighters["Demon Lord"].statuses if s.name == "ContinuousDamage5p"]
+    assert len(poison) == 1 and poison[0].producer is fighters["Guardian"]
+    assert not fighters["Guardian"].has("ContinuousDamage")
+
+
+def test_an_allys_guard_cuts_the_hit_before_def_and_the_guardian_takes_its_own_cut(knowledge, monkeypatch):
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch)
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 0.85)
+    # The Guardian's own 30% only, not the 15% it gives its allies on top.
+    assert boss_hits(battle, fighters, "Guardian")[0] == pytest.approx(1000 * 0.7 * rules.defence_factor(1500))
+
+
+def test_a_bystanders_damage_change_needs_a_condition_about_its_ally(knowledge, monkeypatch):
+    blanket = passive("ChangeDamageMultiplier", "Owner", "-0.5*DMG_MUL", "!relationProducerIsAlly", "BeforeDamageCalculated")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[blanket])
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT)
+
+
+def test_a_bystanders_triggered_passive_needs_a_condition_about_its_ally(knowledge, monkeypatch):
+    poison = passive("ApplyDebuff", "RelationProducer", condition="!relationProducerIsAlly",
+                     statuses=[("ContinuousDamage5p", 2)], chance=1.0)
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[poison])
+    boss_hits(battle, fighters, "Tank")
+    assert not fighters["Demon Lord"].has("ContinuousDamage")
+    boss_hits(battle, fighters, "Guardian")
+    assert fighters["Demon Lord"].has("ContinuousDamage")
+
+
+def test_a_damage_change_on_the_hit_champion_sees_itself_as_the_allied_target(knowledge, monkeypatch):
+    own = passive("ChangeDamageMultiplier", "Owner", "-0.5*DMG_MUL", "relationTargetIsAlly&&ownerIsRelatedEffectTarget",
+                  "BeforeDamageCalculated")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[own])
+    assert boss_hits(battle, fighters, "Guardian")[0] == pytest.approx(1000 * 0.5 * rules.defence_factor(1500))
+
+
+def test_reflect_reaches_only_enemies_under_the_owners_hp_burn(knowledge, monkeypatch):
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch)
+    guardian, tank, boss = fighters["Guardian"], fighters["Tank"], fighters["Demon Lord"]
+    boss_hits(battle, fighters, "Tank")
+    assert guardian.damage_dealt == 0
+    boss.statuses.append(battle_sim.Status("Burn", 2, tank, False))  # someone else's Burn doesn't count
+    boss_hits(battle, fighters, "Tank")
+    assert guardian.damage_dealt == 0
+    boss.statuses.append(battle_sim.Status("Burn", 2, guardian, False))
+    _, notes = boss_hits(battle, fighters, "Tank")
+    # 15% of the hit's 1,000 before the guard's cut, credited to the Guardian; the reflect itself meets no DEF.
+    assert guardian.damage_dealt == pytest.approx(150)
+    assert notes[-1] == "Stoneguard [P] Demon Lord 150"
+    guardian.damage_dealt = 0
+    boss_hits(battle, fighters, "Guardian")
+    assert guardian.damage_dealt == pytest.approx(300)
+
+
+def test_reflect_reads_the_hit_before_def_and_damage_taken_changes_not_the_hp_lost(knowledge, monkeypatch):
+    knowledge.raw["status_effects"] = STATUS_TYPES
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch)
+    guardian, tank = fighters["Guardian"], fighters["Tank"]
+    fighters["Demon Lord"].statuses.append(battle_sim.Status("Burn", 2, guardian, False))
+    tank.statuses.append(battle_sim.Status("ReduceDamageTaken15", 2, tank, True))
+    taken, _ = boss_hits(battle, fighters, "Tank")
+    # The Tank lost the hit after DEF (TANK_HIT), less the guard's 15% and less its ReduceDamageTaken15 buff's 15%.
+    assert taken == pytest.approx(TANK_HIT * 0.85 * 0.85)
+    assert guardian.damage_dealt == pytest.approx(150)
+
+
+def test_reflected_damage_ignores_the_owners_own_damage_changes(knowledge, monkeypatch):
+    boost = passive("ChangeDamageMultiplier", "Owner", "DMG_MUL", "isOwnerProduceRelatedEffect", "BeforeDamageCalculated",
+                    kinds=())
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=GUARD + [boost])
+    fighters["Demon Lord"].statuses.append(battle_sim.Status("Burn", 2, fighters["Guardian"], False))
+    boss_hits(battle, fighters, "Tank")
+    assert fighters["Guardian"].damage_dealt == pytest.approx(150)
+
+
+def test_a_reflect_sets_off_its_max_hp_extra_which_the_boss_caps(knowledge, monkeypatch):
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch)
+    guardian, boss = fighters["Guardian"], fighters["Demon Lord"]
+    boss.statuses.append(battle_sim.Status("Burn", 2, guardian, False))
+    battle.rng.random = lambda: 0.0  # every 30% chance comes up; the boss can't crit (0% C.RATE)
+    _, notes = boss_hits(battle, fighters, "Tank")
+    # 3% of 50M is 1.5M; the boss caps it at 75,000, and nothing (DEF included) takes more off.
+    assert notes[-2:] == ["Stoneguard [P] Demon Lord 150", "Stoneguard [P] Demon Lord 75000"]
+    assert guardian.damage_dealt == pytest.approx(150 + 75000)
+    _, notes = boss_hits(battle, fighters, "Guardian")
+    assert notes[-1] == "Stoneguard [P] Demon Lord 75000"
+
+
+def test_reflects_are_no_longer_listed_as_not_simulated(knowledge, monkeypatch):
+    sim, _, _ = guarded_battle(knowledge, monkeypatch)
+    assert not any("Stoneguard" in item for item in sim.missing.get("Guardian", set()))
+
+
+def test_relation_target_checks_read_the_hits_target(knowledge):
+    _, battle, hero, boss, context = one_battle(knowledge)
+    boss.statuses.append(battle_sim.Status("Burn", 2, hero, False))
+    resolver = battle_sim.Resolver(battle, hero, hero, context, relation_target=boss)
+    assert resolver.call("RelationTargetHasEffectOfKind", ["Burn"]) == 1.0
+    assert resolver.call("TargetHasEffectOfKind", ["Burn"]) == 0.0
+    assert resolver.value("relationTargetIsAlly") == 0.0
+
+
+def holders(fighters, status):
+    return sorted(name for name, fighter in fighters.items() if fighter.has(status))
+
+
+def test_a_passive_aimed_at_the_relation_target_lands_on_the_champion_hit(knowledge, monkeypatch):
+    ally_hit = passive("ApplyBuff", "RelationTarget", condition="relationTargetIsAlly&&!ownerIsRelatedEffectTarget",
+                       statuses=[("Counterattack", 2)])
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[ally_hit])
+    boss_hits(battle, fighters, "Tank")
+    assert holders(fighters, "Counterattack") == ["Tank"]
+    own_hit = passive("ApplyBuff", "RelationTarget", condition="ownerIsRelatedEffectTarget", statuses=[("Counterattack", 2)])
+    fighters["Guardian"].passives = [own_hit]
+    fighters["Tank"].statuses = []
+    boss_hits(battle, fighters, "Guardian")
+    assert holders(fighters, "Counterattack") == ["Guardian"]
+
+
+def test_relation_producer_on_the_owners_own_hit_stays_on_the_owner(knowledge, monkeypatch):
+    rally = passive("ApplyBuff", "RelationProducer", condition="isOwnerProduceRelatedEffect",
+                    statuses=[("IncreaseAttack25", 2)], chance=1.0)
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[rally])
+    guardian, boss = fighters["Guardian"], fighters["Demon Lord"]
+    battle.deal_damage({**BOSS_HIT, "id": 9902}, battle_sim.SkillContext(guardian, guardian.skills[0], boss), boss, [])
+    assert holders(fighters, "IncreaseAttack") == ["Guardian"]
+
+
+def test_only_the_first_living_holder_of_an_only_one_skill_works(knowledge, monkeypatch):
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch)
+    tank, guardian, boss = fighters["Tank"], fighters["Guardian"], fighters["Demon Lord"]
+    tank.passives = tank.passives + list(guardian.passives)  # a second Stoneguard, in slot 1
+    boss.statuses += [battle_sim.Status("Burn", 2, tank, False), battle_sim.Status("Burn", 2, guardian, False)]
+    taken, _ = boss_hits(battle, fighters, "Guardian")
+    # The Tank's copy runs: the Guardian is an ally hit (15% off, 15% reflected by the Tank), not a guard hit (30%).
+    assert taken == pytest.approx(TANK_HIT * 0.85)
+    assert (tank.damage_dealt, guardian.damage_dealt) == (pytest.approx(150), 0)
+    tank.alive = False
+    taken, _ = boss_hits(battle, fighters, "Guardian")
+    assert taken == pytest.approx(TANK_HIT * 0.7)
+    assert guardian.damage_dealt == pytest.approx(300)
+
+
+def test_the_same_damage_change_on_several_teammates_counts_once_per_hit(knowledge, monkeypatch):
+    # The Hydra heads' AoE cut: each carries it, aimed at all allies; one hit loses 10% once, not 10% per carrier.
+    cut = passive("ChangeDamageMultiplier", "RelationTarget", "-0.1*DMG_MUL",
+                  "relatedEffectIsAoe&&relationTargetIsAlly&&!relationProducerIsAlly", "BeforeDamageCalculated")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[cut])
+    tank, boss = fighters["Tank"], fighters["Demon Lord"]
+    tank.passives = tank.passives + [cut]
+    aoe = {**BOSS_HIT, "target": "AllEnemies", "id": 9903}
+    before = tank.hp
+    battle.deal_damage(aoe, battle_sim.SkillContext(boss, boss.skills[0], tank), tank, [])
+    assert before - tank.hp == pytest.approx(TANK_HIT * 0.9)
+
+
+def test_producer_is_related_effect_target_follows_the_hits_target(knowledge, monkeypatch):
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch)
+    guardian, tank, boss = fighters["Guardian"], fighters["Tank"], fighters["Demon Lord"]
+    context = battle_sim.SkillContext(guardian, battle_sim.Skill("P", "P", 0, 0, 0, None, []), boss, passive=True,
+                                      owner_produces=False, relation_target=tank)
+    assert battle_sim.Resolver(battle, guardian, boss, context).value("producerIsRelatedEffectTarget") == 0.0
+    context.relation_target = guardian
+    assert battle_sim.Resolver(battle, guardian, boss, context).value("producerIsRelatedEffectTarget") == 1.0
+
+
+def test_a_bystander_ignores_a_condition_that_only_negates_the_ally_check(knowledge, monkeypatch):
+    cut = passive("ChangeDamageMultiplier", "Owner", "-0.5*DMG_MUL", "!relationTargetIsAlly||!relationProducerIsAlly",
+                  "BeforeDamageCalculated")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[cut])
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT)
+
+
+def test_a_once_per_target_passive_checks_the_same_target_it_records(knowledge, monkeypatch):
+    # A once-per-target extra hit on every enemy, set off by the owner's hits: the boss takes it once per turn, even
+    # when the second hit that sets it off lands on someone else.
+    extra = passive("Damage", "AllEnemies", "0.1*ATK", "isOwnerProduceRelatedEffect&&canUniqueApplyForTargetCurrentTurn")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[extra])
+    guardian, tank, boss = fighters["Guardian"], fighters["Tank"], fighters["Demon Lord"]
+    context = battle_sim.SkillContext(guardian, guardian.skills[0], boss)
+    notes = []
+    battle.deal_damage({**BOSS_HIT, "id": 9904}, context, boss, notes)
+    battle.deal_damage({**BOSS_HIT, "id": 9904}, context, tank, notes)
+    assert [note for note in notes if note.startswith("Stoneguard")] == [f"Stoneguard [P] Demon Lord {round(300 * AFTER_DEFENCE)}"]
+
+
+def test_hp_perc_is_a_share_of_max_hp(knowledge, monkeypatch):
+    fortress = passive("PassiveReflectDamage", "RelationProducer", "0.30*DEALT_DMG",
+                       "ownerIsRelatedEffectTarget&&!relationProducerIsAlly&&HP_PERC>0.5")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[fortress])
+    guardian = fighters["Guardian"]
+    taken, _ = boss_hits(battle, fighters, "Guardian")
+    assert guardian.damage_dealt == pytest.approx(0.3 * taken)
+    guardian.damage_dealt, guardian.hp = 0, guardian.max_hp * 0.4
+    boss_hits(battle, fighters, "Guardian")
+    assert guardian.damage_dealt == 0
+
+
+def test_a_reflect_sets_off_no_hit_passive(knowledge, monkeypatch):
+    sting = passive("ApplyBuff", "Owner", condition="ownerIsRelatedEffectTarget", kinds=(), statuses=[("Counterattack", 2)])
+    warmaster = passive("Damage", "RelationTarget", "0.04*TRG_HP", "isOwnerProduceRelatedEffect&&!relationTargetIsAlly",
+                        "AfterEffectProcessedOnTarget", kinds=())
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=GUARD + [warmaster])
+    guardian, boss = fighters["Guardian"], fighters["Demon Lord"]
+    boss.passives = boss.passives + [sting]
+    boss.statuses.append(battle_sim.Status("Burn", 2, guardian, False))
+    boss_hits(battle, fighters, "Tank")
+    assert guardian.damage_dealt == pytest.approx(150)  # the reflect alone: no Warmaster after it
+    assert not boss.has("Counterattack")
+
+
+def test_target_hp_perc_is_a_share_of_the_targets_max_hp(knowledge, monkeypatch):
+    # An extra heal for a target below half HP, as the game data writes it (TRG_HP_PERC<=0.5).
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch)
+    guardian, tank = fighters["Guardian"], fighters["Tank"]
+    mend = effect("Heal", "Target", "1000", condition="TRG_HP_PERC<=0.5")
+    context = battle_sim.SkillContext(guardian, guardian.skills[0], tank)
+    for share, healed in ((0.6, 0), (0.4, 1000)):
+        tank.hp = tank.max_hp * share
+        battle.apply_effect(mend, context, [guardian, tank], [fighters["Demon Lord"]], [])
+        assert tank.hp - tank.max_hp * share == pytest.approx(healed)

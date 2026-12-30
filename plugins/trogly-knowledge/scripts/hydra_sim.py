@@ -499,8 +499,9 @@ class HydraBattle(Battle):
     def receive(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
         """A digesting head's Digestion absorbs damage first (DigestionProcessor, an AbsorbDamageProcessor); once it is
         empty the champion inside is spat out (cause Destroyed). Absorbed damage takes no HP, so it doesn't score.
-        A hit (not damage over time) on a head with Wrath's counter adds 1 to it, unless the head has Vengeance."""
-        counter = self.hit_counter(target) if not self.over_time and target.alive else None
+        A hit (not damage over time, not reflected damage) on a head with Wrath's counter adds 1 to it, unless the head
+        has Vengeance."""
+        counter = self.hit_counter(target) if not (self.over_time or self.reflecting) and target.alive else None
         if counter is not None and not any(s.name == VENGEANCE for s in target.statuses):
             counter.value += 1
         digestion = next((s for s in target.statuses if s.name == "Digestion"), None)

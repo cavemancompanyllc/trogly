@@ -97,7 +97,7 @@ IMMUNITY_WORDS = {
 SUPPORTED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "Heal", "Revive", "IncreaseStamina", "ReduceStamina", "ExtraTurn",
                    "RemoveDebuff", "RemoveBuff", "ReduceCooldown", "IncreaseCooldown", "ChangeDamageMultiplier",
                    "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects", "ActionForVisualization",
-                   "ChangeCalculatedDamage"}
+                   "ChangeCalculatedDamage", "PassiveReflectDamage"}
 # Passive effects that do something when set off (the rest change damage or block effects, handled where those happen).
 TRIGGERED_KINDS = SUPPORTED_KINDS - {"ChangeDamageMultiplier", "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects",
                                      "ActionForVisualization", "ChangeCalculatedDamage"}
@@ -131,6 +131,19 @@ DAMAGE_PHASES = ("BeforeDamageCalculated", "AfterDamageCalculated", "AfterFinalD
 FALLBACK_DAMAGE_TAKEN = {"IncreaseDamageTaken": 1, "ReduceDamageTaken": -1}
 ENEMY_SKILL_TARGETS = {"AliveEnemies", "AllEnemies", "AliveEnemiesIncludeInvisible"}
 ALLY_SKILL_TARGETS = {"AliveAllies", "AllAllies", "AliveAlliesExceptProducer", "AllAlliesExceptProducer"}
+# A hit on a champion also sets off its teammates' passives, but only those whose condition asks whether the hit's
+# target is their ally (Stoneguard: relationTargetIsAlly&&!ownerIsRelatedEffectTarget); the rest speak of their owner.
+BYSTANDER_MARK = re.compile(r"(?<![!\w])relationTargetIsAlly(?!\w)")  # the name itself, not its negation
+
+
+def asks_if_ally(condition: str | None) -> bool:
+    """Whether a condition asks that a hit's target is the owner's ally (BYSTANDER_MARK)."""
+    return bool(BYSTANDER_MARK.search(condition or ""))
+
+
+# Skills whose text says only one copy on a team works ("If there are multiple Champions on the team with this skill,
+# only one will activate"): the first living holder by slot runs it.
+ONLY_ONE_TEXT = "only one will activate"
 
 
 class BattleError(Exception):
@@ -271,6 +284,7 @@ class Battle:
         self.turn_owner: Fighter | None = None
         self.unique_applied: set[tuple[str, Any, str]] = set()  # (owner, effect id, target) applied once this turn
         self.pending_deaths: list[tuple[Fighter, Fighter | None]] = []
+        self.reflecting = False  # reflected damage is landing: not a hit (does_not_count_as_hit)
         self.effect_uses: dict[tuple[str, Any], int] = {}  # (side, effect id): times it went off this battle
 
     # Passive effect kinds only one kind of encounter acts on (the Hydra's Hunger counters, the Chimera's Trials).
@@ -452,16 +466,23 @@ class Battle:
 
     def fire(self, owner: Fighter, phases: set[str], notes: list[str], kinds: set[str] | None = None,
              other: Fighter | None = None, related_effect: dict[str, Any] | None = None, as_target: bool = False,
-             hit: str | None = None, trigger: "SkillContext | None" = None, dealt: float | None = None) -> None:
+             hit: str | None = None, trigger: "SkillContext | None" = None, dealt: float | None = None,
+             relation_target: Fighter | None = None, bystander: bool = False, hit_value: float | None = None) -> None:
         """Sets off the owner's passive effects whose relation names one of `phases` (and, when it lists effect kinds,
         one of `kinds`): masteries, champion passives, and boss passives alike. Effects a passive causes don't set off
-        further passives, and a unique effect happens once per triggering skill."""
+        further passives, and a unique effect happens once per triggering skill. `as_target`: the owner didn't cause
+        what set it off; `other` then caused it (the relation producer). `relation_target` is the hit's target, and
+        `bystander` marks a hit on a teammate of the owner (only BYSTANDER_MARK passives listen)."""
         if not owner.alive and not phases & DEATH_PHASES:
             return
         if trigger is not None and trigger.passive:
             return
         for passive in owner.passives:
             if passive["kind"] not in TRIGGERED_KINDS and passive["kind"] not in self.encounter_kinds:
+                continue
+            if bystander and not asks_if_ally(passive.get("condition")):
+                continue
+            if not self.passive_active(owner, passive):
                 continue
             relation = passive.get("relation") or {}
             if not set(relation.get("phases") or []) & phases:
@@ -479,7 +500,9 @@ class Battle:
                 trigger.fired.add(key)
             skill = Skill("P", passive.get("skill_name") or "passive", 0, 0, 0, None, [passive])
             context = SkillContext(actor=owner, skill=skill, chosen=other, last_hit=hit, passive=True,
-                                   owner_produces=not as_target, related_effect=related_effect, dealt=dealt)
+                                   owner_produces=not as_target, related_effect=related_effect, dealt=dealt,
+                                   relation_target=relation_target, hit_value=hit_value,
+                                   relation_targets=[relation_target] if relation_target is not None else [])
             allies = [f for f in self.fighters if f.side == owner.side]
             enemies = [f for f in self.fighters if f.side != owner.side]
             self.apply_effect(passive, context, allies, enemies, notes)
@@ -550,6 +573,8 @@ class Battle:
                 self.unique_applied.update((actor.name, effect.get("id"), t.name) for t in targets)
             for target in targets:
                 self.deal_damage(effect, context, target, notes)
+        elif kind == "PassiveReflectDamage":
+            self.reflect(effect, context, targets, chance, allies, enemies, notes)
         elif kind in ("ApplyBuff", "ApplyDebuff"):
             for target in targets:
                 for status in effect.get("statuses") or []:
@@ -603,6 +628,51 @@ class Battle:
                     context.removed += 1
                     self.after_unapplied(effect, status, context, allies, enemies, notes)
 
+    def reflect(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter], chance: float | None,
+                allies: list[Fighter], enemies: list[Fighter], notes: list[str]) -> None:
+        """PassiveReflectDamage: fixed damage, not a hit (no DEF, hit type, roll or affinity; no passives of the
+        dealer's or the target's react to it), credited to the passive's owner. DMG_MUL is the value of the hit that
+        set it off before DEF and damage-taken changes (the HP it took when there is none). The target's own damage
+        changes for the PassiveReflectDamage kind (the Clan Boss's caps) still apply. One reflecting onto all enemies
+        reaches only those under an HP Burn its owner placed (Stoneguard's text; every reflect in a recorded fight came
+        with the owner's Burn on the boss). Passives tied to the reflect's own effect id (Stoneguard's 3% MAX HP extra)
+        follow each target it reaches."""
+        actor = context.actor
+        if effect.get("target") == "AllEnemies":
+            targets = [t for t in targets
+                       if any(status_family(s.name) == "Burn" and s.producer is actor for s in t.statuses)]
+        text = effect.get("multiplier") or ""
+        for target in targets:
+            if not target.alive or (chance is not None and self.rng.random() >= chance):
+                continue
+            try:
+                value = context.hit_value if context.hit_value is not None else context.dealt
+                amount = formula.run(text, Resolver(self, actor, target, context, damage=value or 0.0))
+            except formula.Unsupported as missing:
+                self.sim.miss(actor, f"{context.skill.name}: formula uses {missing.name}")
+                return
+            except formula.FormulaError:
+                self.sim.miss(actor, f"{context.skill.name}: formula {text}")
+                return
+            amount = self.passive_damage(actor, target, amount, effect, scales_by_hp="TRG_HP" in text,
+                                         kind=effect["kind"], dealer_changes=False)
+            self.reflecting = True
+            try:
+                dealt = self.receive(target, actor, amount)
+            finally:
+                self.reflecting = False
+            notes.append(f"{context.skill.name} {target.name} {round(dealt)}")
+            for follow in actor.passives:
+                relation = follow.get("relation") or {}
+                if effect.get("id") is None or relation.get("effect_id") != effect.get("id"):
+                    continue
+                follow_context = SkillContext(
+                    actor=actor, skill=Skill("P", follow.get("skill_name") or "passive", 0, 0, 0, None, [follow]),
+                    chosen=target, relation_targets=[target], passive=True, related_effect=effect, dealt=dealt,
+                    relation_target=target)
+                self.apply_effect(follow, follow_context, allies, enemies, notes)
+            self.settle_deaths()
+
     def selected_statuses(self, effect: dict[str, Any]) -> set[str] | None:
         """UnapplyMode Selected: only the statuses whose type ids StatusEffectTypeIds lists (a status id is its
         EffectType id); None when any buff or debuff can go."""
@@ -649,7 +719,11 @@ class Battle:
         target = effect.get("target")
         alive_allies = [a for a in allies if a.alive]
         alive_enemies = [e for e in enemies if e.alive]
-        if target in ("Producer", "RelationProducer", "Owner", "ActiveHero"):
+        if (target == "RelationProducer" and context.passive and not context.owner_produces
+                and chosen is not None and chosen is not actor):
+            # A passive set off by someone else's effect (its owner or an ally was hit): that someone, the attacker.
+            group = [chosen] if chosen.alive else []
+        elif target in ("Producer", "RelationProducer", "Owner", "ActiveHero"):
             group = [actor]
         elif target in ("AllAllies", "OwnerAllies"):
             group = alive_allies
@@ -779,9 +853,13 @@ class Battle:
             scales = "TRG_HP" in (effect.get("multiplier") or "") or "TRG_B_HP" in (effect.get("multiplier") or "")
             amount = self.passive_damage(actor, target, base, effect, scales_by_hp=scales, kind=effect["kind"],
                                          phase="BeforeDamageCalculated")
-            amount *= self.status_multiplier(actor, target, effect, context) * rules.damage_multipliers(
+            # The hit's value before damage-taken statuses, DEF and reductions (with the base-value passives in, so
+            # Stoneguard's DMG_MUL/0.85 undoes its own cut): what a reflect's DMG_MUL reads. In a recorded fight the 15%
+            # reflects averaged 3.3k while the hits took 4.2k HP each, so it isn't the HP lost.
+            hit_value = amount * rules.damage_multipliers(
                 relation, hit, actor.stat("critical_damage"), context.skill.damage_bonus, 0.0,
                 rules.stat_damage_modifier({}, {}, self.sim.area, actor.boss, target.boss), self.sim.constants)
+            amount = hit_value * self.status_multiplier(actor, target, effect, context)
             amount *= rules.defence_factor(target.stat("defence"), 0.0, defence_modifier(params, actor, target))
             amount *= self.status_reduction(target, effect.get("target") in AOE_TARGETS, "Damage")
             if not fixed:
@@ -795,10 +873,26 @@ class Battle:
             notes.append(f"{label} {target.name} {round(dealt)}")
             if not context.passive:
                 self.fire(actor, HIT_PHASES, notes, kinds={effect["kind"]}, other=target, related_effect=effect, hit=hit,
-                          trigger=context, dealt=dealt)
+                          trigger=context, dealt=dealt, relation_target=target, hit_value=hit_value)
                 self.fire(target, HIT_PHASES, notes, kinds={effect["kind"]}, other=actor, related_effect=effect,
-                          as_target=True, hit=hit, trigger=context, dealt=dealt)
+                          as_target=True, hit=hit, trigger=context, dealt=dealt, relation_target=target, hit_value=hit_value)
+                for ally in self.teammates(target, actor):
+                    self.fire(ally, HIT_PHASES, notes, kinds={effect["kind"]}, other=actor, related_effect=effect,
+                              as_target=True, hit=hit, trigger=context, dealt=dealt, relation_target=target, bystander=True,
+                              hit_value=hit_value)
             self.settle_deaths()
+
+    def teammates(self, target: Fighter, dealer: Fighter | None) -> list[Fighter]:
+        """The living teammates of a hit's target, other than the target and the dealer: bystanders to the hit."""
+        return [f for f in self.fighters if f.alive and f.side == target.side and f is not target and f is not dealer]
+
+    def passive_active(self, owner: Fighter, passive: dict[str, Any]) -> bool:
+        """False for a copy of an only-one-per-team skill (ONLY_ONE_TEXT) whose owner isn't its first living holder."""
+        if not passive.get("only_one"):
+            return True
+        holders = [f for f in self.fighters if f.side == owner.side and f.alive and any(
+            p.get("only_one") and p.get("skill_name") == passive.get("skill_name") for p in f.passives)]
+        return not holders or min(holders, key=lambda f: f.slot) is owner
 
     def status_multiplier(self, actor: Fighter, target: Fighter, effect: dict[str, Any], context: "SkillContext") -> float:
         """StatusChangeDamageMultiplierProcessor (0x182DDA400): every status on the target or the attacker whose own
@@ -847,17 +941,28 @@ class Battle:
 
     def passive_damage(self, actor: Fighter, target: Fighter, amount: float, effect: dict[str, Any] | None,
                        scales_by_hp: bool, related_status: str | None = None, kind: str = "Damage",
-                       phase: str | None = None) -> float:
+                       phase: str | None = None, dealer_changes: bool = True) -> float:
         """Passive damage changes (DAMAGE_CHANGE_KINDS): the dealer's on damage it deals (conditions that name
-        isOwnerProduceRelatedEffect), then the target's on damage it takes (the rest). A passive whose relation lists
-        effect kinds changes only those: a hit is Damage, Poison ContinuousDamage, HP Burn AoEContinuousDamage.
-        `phase` runs only the changes of that phase (DAMAGE_PHASES) on the hit's value at that point; without it every
-        change runs in one pass, for damage over time, which has nothing between the phases."""
-        for owner, outgoing in ((actor, True), (target, False)):
+        isOwnerProduceRelatedEffect), then the target's on damage it takes (the rest), then those of the target's
+        teammates whose condition asks whether the target is their ally (BYSTANDER_MARK: Stoneguard's 15% for allies).
+        A passive whose relation lists effect kinds changes only those: a hit is Damage, Poison ContinuousDamage, HP
+        Burn AoEContinuousDamage. `phase` runs only the changes of that phase (DAMAGE_PHASES) on the hit's value at that
+        point; without it every change runs in one pass, for damage over time, which has nothing between the phases.
+        `dealer_changes` False skips the dealer's own changes (reflected damage). On the receiving side the same change
+        (same kind, formula, condition, kinds and phase) counts once per hit however many teammates carry it: each
+        Hydra head's "all Hydra Heads take 10% less from AoE" is one 10%, not 10% per head (assumed from the game text;
+        the recorded fights don't log the change and are too noisy to settle it)."""
+        owners = [(actor, True, False)] if dealer_changes else []
+        owners.append((target, False, False))
+        owners += [(ally, False, True) for ally in self.teammates(target, actor)]
+        taken: set[tuple[Any, ...]] = set()
+        for owner, outgoing, bystander in owners:
             if owner is None:
                 continue
             for passive in owner.passives:
                 if passive["kind"] not in DAMAGE_CHANGE_KINDS or not passive.get("multiplier"):
+                    continue
+                if not self.passive_active(owner, passive):
                     continue
                 if phase is not None and damage_phase(passive) != phase:
                     continue
@@ -867,12 +972,19 @@ class Battle:
                 condition = passive.get("condition") or "1"
                 if ("isOwnerProduceRelatedEffect" in condition) != outgoing:
                     continue
+                if bystander and not asks_if_ally(condition):
+                    continue
+                same = (passive["kind"], passive["multiplier"], condition, tuple(sorted(kinds)), damage_phase(passive))
+                if not outgoing and same in taken:
+                    continue
                 resolver = Resolver(self, owner, target if outgoing else actor, None, damage=amount, related_effect=effect,
                                     related_status=related_status, scales_by_hp=scales_by_hp,
-                                    related_producer=actor, owner_produces=outgoing)
+                                    related_producer=actor, owner_produces=outgoing, relation_target=target)
                 try:
                     if formula.run(condition, resolver):
                         amount += formula.run(passive["multiplier"], resolver)
+                        if not outgoing:
+                            taken.add(same)
                 except formula.Unsupported as missing:
                     self.sim.miss(owner, f"passive {passive.get('skill_name')}: uses {missing.name}")
                 except formula.FormulaError:
@@ -1102,6 +1214,8 @@ class SkillContext:
     fired: set[tuple[str, Any]] = field(default_factory=set)  # unique passive effects already set off by this skill
     removed: int = 0  # buffs or debuffs this skill has removed so far (removedEffectsCount)
     dealt: float | None = None  # a hit-phase passive: the damage of the hit that set it off (DEALT_DMG)
+    relation_target: Fighter | None = None  # a hit-phase passive: the target of the hit that set it off
+    hit_value: float | None = None  # a hit-phase passive: that hit's value before DEF and damage-taken changes
 
 
 class Resolver:
@@ -1109,8 +1223,11 @@ class Resolver:
 
     def __init__(self, battle: Battle, owner: Fighter, target: Fighter | None, context: SkillContext | None,
                  damage: float | None = None, related_effect: dict[str, Any] | None = None, related_status: str | None = None,
-                 scales_by_hp: bool = False, related_producer: Fighter | None = None, owner_produces: bool = True):
+                 scales_by_hp: bool = False, related_producer: Fighter | None = None, owner_produces: bool = True,
+                 relation_target: Fighter | None = None):
         self.battle = battle
+        # The target of the hit or effect that set a passive off, when known; else the Resolver's target stands in.
+        self.relation_target = relation_target
         self.owner = owner
         self.target = target
         self.context = context
@@ -1126,6 +1243,8 @@ class Resolver:
             # A passive set off on its owner's receiving end: the one who caused it is the relation producer.
             if self.related_producer is None and context.passive and not context.owner_produces:
                 self.related_producer = context.chosen
+            if self.relation_target is None:
+                self.relation_target = context.relation_target
 
     def value(self, name: str) -> float:
         owner, target = self.owner, self.target
@@ -1138,7 +1257,7 @@ class Resolver:
             if key == "B_HP":
                 return target.base.get("health", target.max_hp)
             if key == "HP_PERC":
-                return 100 * target.hp / target.max_hp
+                return target.hp / target.max_hp  # a share, 0 to 1, as the game data compares it (HP_PERC>0.5)
             if key == "CUR_HP":
                 return target.hp
             if key == "DSTR_HP":
@@ -1151,7 +1270,7 @@ class Resolver:
                 return target.count_of(False)
         simple = {
             "CUR_HP": lambda: owner.hp,
-            "HP_PERC": lambda: 100 * owner.hp / owner.max_hp,
+            "HP_PERC": lambda: owner.hp / owner.max_hp,
             "MAX_STAMINA": lambda: self.battle.sim.to_turn / ONE,
             "OWNERS_TURN_NUMBER": lambda: owner.turns_taken,
             "DMG_MUL": lambda: self.damage if self.damage is not None else 0.0,
@@ -1163,7 +1282,9 @@ class Resolver:
             "relatedEffectWasRedirected": lambda: 0.0,
             "reletionEffectScalesByTargetHp": lambda: float(self.scales_by_hp),
             "isOwnerProduceRelatedEffect": lambda: float(self.owner_produces),
-            "ownerIsRelatedEffectTarget": lambda: float(not self.owner_produces),
+            # A teammate's passive set off by a hit on another ally is on neither end of it.
+            "ownerIsRelatedEffectTarget": lambda: float(self.relation_target is owner if self.relation_target is not None
+                                                        else not self.owner_produces),
             "REL_PRODUCER_RARITY": lambda: float(self.related_producer.rarity if self.related_producer else 0),
             "relatedEffectId": lambda: float((self.related_effect or {}).get("id") or 0),
             "relatedStatusEffectTypeId": lambda: float(status_code(self.related_status)) if self.related_status else 0.0,
@@ -1178,7 +1299,7 @@ class Resolver:
             "enemiesWithoutBuffsCount": lambda: float(sum(1 for f in self.battle.fighters
                                                           if f.side != owner.side and f.alive and not f.count_of(True))),
             "ownersLevel": lambda: float(owner.level),
-            "producerIsRelatedEffectTarget": lambda: float(not self.owner_produces),
+            "producerIsRelatedEffectTarget": lambda: self.value("ownerIsRelatedEffectTarget"),
             "relatedEffectIsAoe": lambda: float((self.related_effect or {}).get("target") in AOE_TARGETS),
             "relationDamageIsNotHit": lambda: float(self.related_status is not None),
             "relationProducerIsBoss": lambda: float(self.related_producer is not None and self.related_producer.boss),
@@ -1207,9 +1328,14 @@ class Resolver:
     def relation_value(self, name: str) -> float | None:
         """Names about the hit or effect that set a passive off. The Resolver's target is that effect's target: a
         passive's RelationTarget, or the hit's target when a damage passive is weighed."""
-        owner, target = self.owner, self.target
-        if name in ("relationTargetIsAlly", "relationTargetIsBoss", "REL_TRG_HP", "REL_TRG_CUR_HP", "targetIsDying",
-                    "canUniqueApplyForTargetCurrentTurn"):
+        owner = self.owner
+        if name == "canUniqueApplyForTargetCurrentTurn":
+            # Keyed by the effect's own target, as apply_effect records it.
+            if self.target is None:
+                raise formula.Unsupported(name)
+            return float(self.unique_key(self.target.name) not in self.battle.unique_applied)
+        target = self.relation_target if self.relation_target is not None else self.target
+        if name in ("relationTargetIsAlly", "relationTargetIsBoss", "REL_TRG_HP", "REL_TRG_CUR_HP", "targetIsDying"):
             if target is None:
                 raise formula.Unsupported(name)
             if name == "relationTargetIsAlly":
@@ -1220,9 +1346,7 @@ class Resolver:
                 return target.max_hp
             if name == "REL_TRG_CUR_HP":
                 return target.hp
-            if name == "targetIsDying":
-                return float(not target.alive or target.hp <= 0)
-            return float(self.unique_key(target.name) not in self.battle.unique_applied)
+            return float(not target.alive or target.hp <= 0)  # targetIsDying
         if name == "relationProducerIsAlly":
             producer = self.related_producer or (owner if self.owner_produces else None)
             if producer is None:
@@ -1248,8 +1372,10 @@ class Resolver:
                 raise formula.Unsupported(f"{name}({kind})")
             return float(any(status_family(s.name) in families or s.name in families for s in fighter.statuses))
 
-        if name in ("TargetHasEffectOfKind", "RelationTargetHasEffectOfKind"):
+        if name == "TargetHasEffectOfKind":
             return has(self.target, args[0])
+        if name == "RelationTargetHasEffectOfKind":
+            return has(self.relation_target if self.relation_target is not None else self.target, args[0])
         if name in ("ProducerHasEffectOfKind", "OwnerHasEffectOfKind"):
             return has(self.owner, args[0])
         if name == "RelationProducerHasEffectOfKind":
@@ -1496,9 +1622,10 @@ class Simulator:
         for skill_id in champion_type.get("skill_ids") or []:
             skill = self.knowledge.skills.get(str(skill_id)) or {}
             passive_skill = bool(skill) and is_passive_skill(skill)
+            only_one = ONLY_ONE_TEXT in (skill.get("description") or "").lower()
             for effect in skill.get("effects") or []:
                 if passive_skill or effect.get("passive"):
-                    passives.append({**effect, "skill_name": skill.get("name")})
+                    passives.append({**effect, "skill_name": skill.get("name"), "only_one": only_one})
         return passives
 
     def mastery_passives(self, champion: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1713,6 +1840,14 @@ def assumptions(sim: Simulator) -> list[str]:
         "at turn start or end, on a death); effects they cause don't set off further passives. Artifact set skills run "
         "the same way when the knowledge file has them, and so do blessing skills (the skill for the highest awakening "
         "grade reached; assumed).",
+        "A hit also sets off the passives of the target's teammates whose condition asks whether the target is their "
+        "ally (Stoneguard's 15% less damage and its reflect); other passives of a bystander don't react to it.",
+        "Reflected damage (PassiveReflectDamage) is fixed, not a hit, and credited to its owner; the Clan Boss's caps "
+        "still apply. A reflect onto all enemies reaches only those under an HP Burn its owner placed: Stoneguard's "
+        "text says so and a recorded fight showed reflects only while the Geomancer's Burn was on the boss; the effect "
+        "data doesn't carry this gate.",
+        "A damage change several teammates carry in the same form (the Hydra heads' 10% less from AoE) counts once per "
+        "hit, and of a skill only one copy on a team may run (Stoneguard) only the first living holder's works.",
     ]
     if sim.fallback_statuses:
         notes.append("This knowledge file predates the export of status effect types, so "
