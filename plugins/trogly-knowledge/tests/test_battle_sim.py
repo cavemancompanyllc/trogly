@@ -2004,3 +2004,399 @@ def test_without_a_cap_fire_mark_deals_a_quarter_of_its_holders_max_hp_and_5_per
     assert medic.hp == pytest.approx(medic.max_hp * 0.75)
     assert hero.hp == pytest.approx(hero.max_hp * 0.95)
     assert boss.damage_dealt == pytest.approx(medic.max_hp * 0.25 + hero.max_hp * 0.05)
+
+
+# DEF changes, stat changes and hero counters (Back to the Abyss, Helmsmasher, Slayer, Caustic Blood, Evil's Nightmare)
+
+
+def defence_battle(knowledge, monkeypatch, passives=(), effects=None, text=""):
+    """The Poisoner (3,000 ATK, no crits, no roll) with `passives` as a passive skill of its kit and `effects` (and
+    `text`) as its A1; the boss has 1,500 DEF."""
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    if effects is not None:
+        knowledge.raw["skills"]["11"] = skill("Abyss", effects=effects, description=text)
+    if passives:
+        knowledge.raw["skills"]["13"] = skill("Kit [P]", targets=None, effects=list(passives))
+    sim, battle, hero, boss, context = one_battle(knowledge, STATUS_TYPES)
+    hero.stats["critical_chance"] = 0.0
+    return sim, battle, hero, boss, context
+
+
+def test_a_hits_own_def_change_adds_to_its_ignore_def_when_its_condition_holds(knowledge, monkeypatch):
+    # Back to the Abyss: the hit ignores 25%, and another 25% when the target is a boss (the race isn't read).
+    tied = {**effect("ChangeDefenceModifier", "RelationTarget", "-0.25",
+                     condition="(targetRaceId==Corrupted_Race)||(targetIsBoss)||(targetIsMinion)"),
+            "relation": {"effect_id": 111, "kinds": [], "phases": ["BeforeDamageCalculated"]}}
+    hit = {**effect("Damage", multiplier="1*ATK"), "id": 111, "damage_params": {"defence_modifier": -0.25}}
+    sim, battle, hero, boss, _ = defence_battle(knowledge, monkeypatch, effects=[hit, tied])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert hero.damage_dealt == pytest.approx(3000 * rules.defence_factor(1500, 0, -0.5))
+    assert "Poisoner" not in sim.missing
+    # Tied to another hit effect, it leaves this one alone.
+    tied["relation"]["effect_id"] = 222
+    sim, battle, hero, boss, _ = defence_battle(knowledge, monkeypatch, effects=[hit, tied])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert hero.damage_dealt == pytest.approx(3000 * rules.defence_factor(1500, 0, -0.25))
+
+
+SLAYER = passive("ChangeDefenceModifier", "RelationTarget", "-0.3",
+                 "isOwnerProduceRelatedEffect&&!relationTargetIsAlly&&relatedEffectIsAoe", "BeforeDamageCalculated")
+HELMSMASHER = passive("ChangeDefenceModifier", "RelationTarget", "-0.25", "isOwnerProduceRelatedEffect&&!relationTargetIsAlly",
+                      "BeforeDamageCalculated", chance=1.0)
+NEVER = passive("ChangeDefenceModifier", "RelationTarget", "-0.5", "isOwnerProduceRelatedEffect", "BeforeDamageCalculated",
+                chance=0.0)
+
+
+def test_the_dealers_def_change_passives_follow_their_condition_and_chance(knowledge, monkeypatch):
+    sim, battle, hero, boss, context = defence_battle(knowledge, monkeypatch, passives=[SLAYER, HELMSMASHER, NEVER])
+    battle.deal_damage({**HIT, "id": 1}, context, boss, [])  # single target: Helmsmasher only, Slayer needs AoE
+    assert hero.damage_dealt == pytest.approx(3000 * rules.defence_factor(1500, 0, -0.25))
+    hero.damage_dealt = 0.0
+    battle.deal_damage({**HIT, "id": 2, "target": "AllEnemies"}, context, boss, [])
+    assert hero.damage_dealt == pytest.approx(3000 * rules.defence_factor(1500, 0, -0.55))
+    assert not any("ChangeDefenceModifier" in item for item in sim.missing.get("Poisoner", []))
+
+
+def test_def_changes_stop_at_all_def_ignored(knowledge, monkeypatch):
+    hit = {**effect("Damage", multiplier="1*ATK"), "id": 111, "damage_params": {"defence_modifier": -0.5}}
+    wide = passive("ChangeDefenceModifier", "RelationTarget", "-0.8", "isOwnerProduceRelatedEffect", "BeforeDamageCalculated")
+    _, battle, hero, boss, _ = defence_battle(knowledge, monkeypatch, passives=[wide], effects=[hit])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert hero.damage_dealt == pytest.approx(3000)
+
+
+def test_a_status_placed_by_the_producer_is_told_from_anothers(knowledge):
+    _, battle, hero, boss, context = one_battle(knowledge)
+    resolver = battle_sim.Resolver(battle, hero, boss, context)
+    boss.statuses.append(battle_sim.Status("ContinuousDamage5p", 2, boss, False))
+    assert resolver.call("TargetHasEffectOfKindPlacedByProducer", ["ContinuousDamage_KindId"]) == 0.0
+    boss.statuses.append(battle_sim.Status("ContinuousDamage5p", 2, hero, False))
+    assert resolver.call("TargetHasEffectOfKindPlacedByProducer", ["ContinuousDamage_KindId"]) == 1.0
+    assert resolver.call("TargetHasEffectOfKindPlacedByProducer", ["AoEContinuousDamage_KindId"]) == 0.0
+
+
+CAUSTIC = passive("PassiveChangeStats", "AllEnemies",
+                  "-0.2*TRG_B_DEF*TargetHasEffectOfKindPlacedByProducer(ContinuousDamage_KindId)",
+                  phase="AfterTurnStarted", kinds=(), effect_no=43)
+
+
+def test_a_stat_change_lowers_def_while_its_owners_poison_is_on_and_adds_to_decrease_def(knowledge, monkeypatch):
+    _, battle, hero, boss, _ = defence_battle(knowledge, monkeypatch, passives=[CAUSTIC])
+    battle.fire(hero, battle_sim.TURN_START_PHASES, [])
+    assert boss.stat("defence") == pytest.approx(1500)
+    poison = battle_sim.Status("ContinuousDamage5p", 2, hero, False)
+    boss.statuses.append(poison)
+    assert boss.stat("defence") == pytest.approx(1500)  # read at the next turn's start
+    battle.fire(hero, battle_sim.TURN_START_PHASES, [])
+    assert boss.stat("defence") == pytest.approx(1200)
+    # Decrease DEF 60% takes its share of the 1,500, not of the 1,200: 1,500 - 900 - 300.
+    boss.statuses.append(battle_sim.Status("DecreaseDefence60", 2, hero, False))
+    assert boss.stat("defence") == pytest.approx(300)
+    hero.alive = False
+    assert boss.stat("defence") == pytest.approx(600)
+    hero.alive = True
+    boss.statuses.remove(poison)
+    battle.fire(hero, battle_sim.TURN_START_PHASES, [])
+    assert boss.stat("defence") == pytest.approx(600)
+
+
+STACKS = {**passive("PassiveChangeStats", "Producer", "0.05*B_ATK*HeroCounterWithId(3)",
+                    "thereIsNoRelation||isOwnerProduceRelatedEffect&&relationSkillId==11", "AfterEffectProcessed",
+                    kinds=("SetHeroCounter",)), "id": 44}
+
+
+def stacking_battle(knowledge, monkeypatch, text=ABYSS_TEXT):
+    """Back to the Abyss's ATK growth: each of A1's two hits adds 1 to hero counter 3, and the kit's stat change gives
+    5% of B_ATK per count. The Poisoner's battle ATK is 3,000, its calculated base ATK 1,000."""
+    hit = {**effect("Damage", multiplier="1*ATK", count=2), "id": 111}
+    count = {**effect("SetHeroCounter", "Producer", "HeroCounterWithId(3)+1"),
+             "relation": {"effect_id": 111, "kinds": [], "phases": ["AfterDamageDealt"]}}
+    sim, battle, hero, boss, _ = defence_battle(knowledge, monkeypatch, passives=[STACKS], effects=[hit, count], text=text)
+    hero.base["attack"] = 1000.0
+    return sim, battle, hero, boss
+
+
+def test_each_hit_adds_to_the_hero_counter_and_the_next_skill_use_has_the_atk_it_gives(knowledge, monkeypatch):
+    sim, battle, hero, boss = stacking_battle(knowledge, monkeypatch)
+    battle.use_skill(hero, hero.skills[0], [])
+    assert hero.counters["hero:3"] == 2
+    # 5% of the 3,000 battle ATK per count, not of the 1,000 base. A skill's hits share the value read before the first.
+    assert hero.stat("attack") == pytest.approx(3300)
+    assert hero.damage_dealt == pytest.approx(2 * 3000 * AFTER_DEFENCE)
+    battle.use_skill(hero, hero.skills[0], [])
+    assert hero.damage_dealt == pytest.approx(2 * (3000 + 3300) * AFTER_DEFENCE)
+    assert "Poisoner" not in sim.missing
+    for _ in range(4):
+        battle.use_skill(hero, hero.skills[0], [])
+    assert hero.counters["hero:3"] == 12
+    assert hero.stat("attack") == pytest.approx(4500)  # stops at the text's 50%
+
+
+def test_the_atk_growths_cap_comes_from_the_kits_text(knowledge, monkeypatch):
+    sim = battle_sim.Simulator(knowledge, STATE)
+    knowledge.raw["skills"]["11"] = skill("Abyss", description=ABYSS_TEXT)
+    knowledge.raw["skills"]["13"] = skill("Kit [P]", targets=None, effects=[STACKS])
+    poisoner = next(t for t in knowledge.raw["champion_types"] if t["type_id"] == 1)
+    capped = [p for p in sim.passives_for(poisoner) if p.get("id") == 44]
+    assert capped[0]["stat_cap"] == pytest.approx(0.5)  # the "this Champion's ATK" sentence's, not the 25%
+    knowledge.raw["skills"]["11"] = skill("Abyss", description="Attacks 1 enemy 2 times.")
+    assert "stat_cap" not in [p for p in sim.passives_for(poisoner) if p.get("id") == 44][0]
+
+
+NIGHTMARE_TEXT = "Activates Jab skill every fifth turn this Champion takes."
+NIGHTMARE = [
+    passive("SetHeroCounter", "Producer", "HeroCounterWithId(2)+1", "isOwnersTurn", "AfterTurnStarted", kinds=(),
+            effect_no=41),
+    passive("ActivateSkill", "Producer", None, "HeroCounterWithId(2)==5", "AfterEffectProcessed", kinds=(), effect_id=41),
+    passive("SetHeroCounter", "Producer", "HeroCounterWithId(2)*0", "HeroCounterWithId(2)==5", "TurnFinished", kinds=()),
+]
+
+
+def test_an_activated_skill_runs_at_the_start_of_every_fifth_turn(knowledge, monkeypatch):
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    knowledge.raw["skills"]["13"] = skill("Evil's Nightmare [P]", targets=None, effects=NIGHTMARE,
+                                          description=NIGHTMARE_TEXT)
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    battle.record = True
+    hero.never = {"A2", "A3"}
+    for _ in range(10):
+        battle.take_turn(hero)
+    activated = [entry["turn"] for entry in battle.timeline if "activates A1 Jab" in entry["events"]]
+    assert activated == [5, 10]
+    # Every turn has its own Jab; the fifth and tenth have the activated one on top.
+    hits = [sum(1 for event in entry["events"] if event.split()[0] in ("hits", "crit")) for entry in battle.timeline]
+    assert hits == [1, 1, 1, 1, 2, 1, 1, 1, 1, 2]
+    assert hero.counters["hero:2"] == 0
+    assert not any("ActivateSkill" in item for item in sim.missing.get("Poisoner", []))
+
+
+def test_a_counter_a_passive_sets_leaves_the_stat_change_for_hero_skills_alone(knowledge, monkeypatch):
+    # Evil's Nightmare's turn count is a hero counter too; Tholin's ATK growth asks only about Back to the Abyss.
+    knowledge.raw["skills"]["13"] = skill("Evil's Nightmare [P]", targets=None, effects=NIGHTMARE + [STACKS],
+                                          description=NIGHTMARE_TEXT)
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    hero.never = {"A2", "A3"}
+    for _ in range(5):
+        battle.take_turn(hero)
+    assert hero.counters["hero:2"] == 0 and not hero.stat_changes
+    assert "Poisoner" not in sim.missing
+
+
+def test_an_activated_skill_its_text_does_not_name_is_reported(knowledge):
+    knowledge.raw["skills"]["13"] = skill("Evil's Nightmare [P]", targets=None, effects=NIGHTMARE,
+                                          description="Activates a skill every fifth turn.")
+    sim = battle_sim.Simulator(knowledge, STATE)
+    sim.team_fighters([{"champion": "Poisoner"}])
+    assert any("ActivateSkill" in item for item in sim.missing["Poisoner"])
+
+
+def test_there_is_no_relation_without_a_skill_use_or_from_a_passives_own_trigger(knowledge):
+    _, battle, hero, boss, context = one_battle(knowledge)
+    assert battle_sim.Resolver(battle, hero, boss, None).value("thereIsNoRelation") == 1.0
+    stand_in = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Kit", 0, 0, 0, None, []), None, passive=True)
+    assert battle_sim.Resolver(battle, hero, boss, stand_in).value("thereIsNoRelation") == 1.0
+    assert battle_sim.Resolver(battle, hero, boss, context).value("thereIsNoRelation") == 0.0
+    # Swift Justice set off by a Stun its owner placed: a passive's context, but the debuff is its relation.
+    reacting = battle_sim.SkillContext(hero, stand_in.skill, None, passive=True, related_effect=HIT)
+    assert battle_sim.Resolver(battle, hero, boss, reacting).value("thereIsNoRelation") == 0.0
+    assert battle_sim.Resolver(battle, hero, boss, stand_in, related_effect=HIT).value("thereIsNoRelation") == 0.0
+
+
+def test_a_growth_on_two_stats_and_on_its_owner_as_target_gets_the_texts_cap(knowledge):
+    # Toshiro: "increases this Champion’s ATK and HP by 5% ... (stacks up to 100%)", formula 0.05*TRG_B_ATK on himself.
+    text = ("Attacks 4 times at random. Each hit increases this Champion\u2019s ATK and HP by 5% while in their Base "
+            "Form (stacks up to 100%).")
+    grow = {**passive("PassiveChangeStats", "Producer", "0.05*TRG_B_ATK*HeroCounterWithId(2)", phase="AfterEffectProcessed",
+                      kinds=("SetHeroCounter",)), "id": 46}
+    knowledge.raw["skills"]["11"] = skill("Base Form", description=text)
+    knowledge.raw["skills"]["13"] = skill("Kit [P]", targets=None, effects=[grow])
+    poisoner = next(t for t in knowledge.raw["champion_types"] if t["type_id"] == 1)
+    capped = [p for p in battle_sim.Simulator(knowledge, STATE).passives_for(poisoner) if p.get("id") == 46]
+    assert capped[0]["stat_cap"] == pytest.approx(1.0)
+    # On enemies the same formula is theirs to lose, not the owner's growth: no cap from this text.
+    knowledge.raw["skills"]["13"] = skill("Kit [P]", targets=None, effects=[{**grow, "target": "AllEnemies"}])
+    assert "stat_cap" not in [p for p in battle_sim.Simulator(knowledge, STATE).passives_for(poisoner) if p.get("id") == 46][0]
+
+
+GLOOM_COUNT = {**effect("SetHeroCounter", "Owner", "HeroCounterWithId(1)+1"), "id": 2001}
+GLOOM_RESET = {**effect("SetHeroCounter", "Owner", "0", condition="isOwnersTurn"), "id": 2002,
+               "relation": {"effect_id": None, "kinds": [], "phases": ["TurnFinished"]}}
+
+
+def test_a_literal_counter_reset_sets_the_counter_its_skill_names(knowledge):
+    # Gloomwrecker: the count grows during the skill and a literal "0" resets it; without the reset it grows forever.
+    knowledge.raw["skills"]["11"] = skill("Gloom", effects=[GLOOM_COUNT, GLOOM_RESET])
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    battle.turn_owner = hero
+    battle.use_skill(hero, hero.skills[0], [])
+    assert hero.counters["hero:1"] == 0
+    assert "Poisoner" not in sim.missing
+    # A passive's literal reset takes its counter from its own skill's other effects too.
+    knowledge.raw["skills"]["13"] = skill("Nightmare [P]", targets=None, effects=NIGHTMARE[:2] + [
+        passive("SetHeroCounter", "Producer", "0", "HeroCounterWithId(2)==5", "TurnFinished", kinds=())])
+    reset = [p for p in battle_sim.Simulator(knowledge, STATE).passives_for(knowledge.types[1]) if p.get("multiplier") == "0"]
+    assert reset[0]["hero_counters"] == ["2"]
+
+
+def test_a_reset_whose_counter_is_unknown_leaves_the_counters_readers_out(knowledge):
+    knowledge.raw["skills"]["11"] = skill("Gloom", effects=[GLOOM_RESET])
+    sim, battle, hero, boss, context = one_battle(knowledge)
+    battle.turn_owner = hero
+    hero.counters["hero:1"] = 7.0
+    battle.use_skill(hero, hero.skills[0], [])
+    assert any("which counter isn't known" in item for item in sim.missing["Poisoner"])
+    with pytest.raises(formula.Unsupported):
+        battle_sim.Resolver(battle, hero, boss, context).call("HeroCounterWithId", [1])
+
+
+def test_a_fixed_hit_takes_no_def_changes_and_rolls_none(knowledge, monkeypatch):
+    # Warmaster's hits came to the same values from a dealer with Helmsmasher as from dealers without it.
+    halves = {**HELMSMASHER, "chance": 0.5}
+    sim, battle, hero, boss, context = defence_battle(knowledge, monkeypatch, passives=[HELMSMASHER, halves])
+    fixed = {**HIT, "id": 1, "damage_params": {"is_fixed": True}}
+    before = battle.rng.getstate()
+    battle.deal_damage(fixed, context, boss, [])
+    assert hero.damage_dealt == pytest.approx(3000 * rules.defence_factor(1500, 0, 0))
+    assert battle.rng.getstate() == before
+
+
+def test_a_formulas_owner_as_its_own_target_reads_its_battle_stat(knowledge, monkeypatch):
+    # A Toshiro-shaped self formula: TRG_B_ATK on its owner is the owner's B_ATK (battle ATK), as in the cap's basis.
+    grow = {**passive("PassiveChangeStats", "Producer", "0.1*TRG_B_ATK", phase="AfterTurnStarted", kinds=()),
+            "id": 45, "stat_cap": 0.05}
+    _, battle, hero, boss, context = defence_battle(knowledge, monkeypatch, passives=[grow])
+    hero.base["attack"] = 1000.0
+    resolver = battle_sim.Resolver(battle, hero, hero, context)
+    assert resolver.value("TRG_B_ATK") == resolver.value("B_ATK") == pytest.approx(3000)
+    assert battle_sim.Resolver(battle, hero, boss, context).value("TRG_B_ATK") == pytest.approx(BOSS_STATS["attack"])
+    battle.fire(hero, battle_sim.TURN_START_PHASES, [])
+    assert hero.stat("attack") == pytest.approx(3150)  # 300 capped at 5% of 3,000, not of the 1,000 base
+
+
+@pytest.mark.parametrize("text, name", [
+    ("Attacks 1 enemy. Instantly activates the Crack Armor skill if the target is killed.", "Crack Armor"),
+    ("Instantly activates the [Baneful Burst] skill.", "Baneful Burst"),
+    ("Fills this Champion's Turn Meter and instantly activates the Death's Majesty skill.", "Death's Majesty"),
+    ("Activates Demonbreaker skill every fifth turn.", "Demonbreaker"),
+])
+def test_the_activated_skills_name_comes_without_article_or_brackets(text, name):
+    assert battle_sim.text_settings(effect("ActivateSkill", "Producer"), {"description": text})["activated_skill"] == name
+
+
+def test_an_activated_skill_on_another_target_is_reported_not_run(knowledge):
+    other = [*NIGHTMARE[:1], {**NIGHTMARE[1], "target": "RandomEnemy"}, NIGHTMARE[2]]
+    knowledge.raw["skills"]["13"] = skill("Devastate [P]", targets=None, effects=other, description=NIGHTMARE_TEXT)
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    assert any("ActivateSkill on RandomEnemy" in item for item in sim.missing["Poisoner"])
+    battle.record = True
+    hero.never = {"A2", "A3"}
+    for _ in range(5):
+        battle.take_turn(hero)
+    assert not any("activates" in event for entry in battle.timeline for event in entry["events"])
+
+
+def mastery_battle(knowledge, masteries):
+    """The Poisoner with `masteries` ({id: effect}) and the boss."""
+    for mastery_id, made in masteries.items():
+        knowledge.raw["skills"][mastery_id] = skill(f"Mastery {mastery_id}", targets=None, effects=[made])
+    state = json.loads(json.dumps(STATE))
+    state["champions"][0]["masteries"] = list(masteries)
+    sim = battle_sim.Simulator(knowledge, state)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    hero, boss = sim.fresh_copy(sim.team_fighters([{"champion": "Poisoner"}]) + [sim.boss_fighter(stage, None)])
+    return sim, battle_sim.Battle(sim, [hero, boss], 1, record=False), hero, boss
+
+
+def test_only_a_masterys_fixed_bonus_to_its_owner_is_left_to_the_calculated_stats(knowledge):
+    keen = passive("PassiveChangeStats", "Owner", "0.1", phase="AfterTurnStarted", kinds=())
+    swarm = passive("PassiveChangeStats", "Owner", "aliveEnemiesCount*4", phase="AfterTurnStarted", kinds=())
+    chains = passive("PassiveChangeStats", "AllEnemies", "-0.1*TRG_B_SPD", phase="AfterTurnStarted", kinds=())
+    sim, battle, hero, boss = mastery_battle(knowledge, {"500122": keen, "500333": swarm, "600020": chains})
+    battle.fire(hero, battle_sim.TURN_START_PHASES, [])
+    assert hero.stat("speed") == pytest.approx(200)  # the owner's own bonuses change nothing here
+    assert boss.stat("speed") == pytest.approx(108)  # an enemy's SPD cut runs
+    missing = sim.missing.get("Poisoner", set())
+    assert [item for item in missing if "500333" in item] == [
+        "passive Mastery 500333: PassiveChangeStats (a stat bonus that depends on the battle)"]
+    assert not any("500122" in item or "600020" in item or "PassiveChangeStats without" in item for item in missing)
+
+
+def test_a_revived_champion_keeps_its_counters_and_atk_growth(knowledge, monkeypatch):
+    # Recorded Clan Boss fight: Back to the Abyss's hits right after Tholin's revive matched those before his death
+    # under the same statuses, not the smaller ones from the fight's start.
+    sim, battle, hero, boss = stacking_battle(knowledge, monkeypatch)
+    battle.use_skill(hero, hero.skills[0], [])
+    battle.die(hero, boss)
+    revive = effect("Revive", "AllDeadAllies", "0.5")
+    battle.apply_effect(revive, battle_sim.SkillContext(hero, hero.skills[0], hero), [hero], [boss], [])
+    assert hero.alive
+    assert hero.counters["hero:3"] == 2
+    assert hero.stat("attack") == pytest.approx(3300)
+
+
+def test_a_stunned_turn_still_counts_toward_the_fifth(knowledge, monkeypatch):
+    # Recorded fight: Tholin's stunned 23rd turn counted; Demonbreaker came on his 25th.
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    knowledge.raw["skills"]["13"] = skill("Evil's Nightmare [P]", targets=None, effects=NIGHTMARE,
+                                          description=NIGHTMARE_TEXT)
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    battle.record = True
+    hero.never = {"A2", "A3"}
+    for turn in range(1, 11):
+        if turn == 3:
+            hero.statuses.append(battle_sim.Status("Stun", 1, boss, False))
+        battle.take_turn(hero)
+    activated = [entry["turn"] for entry in battle.timeline if "activates A1 Jab" in entry["events"]]
+    assert activated == [5, 10]
+
+
+def test_a_counter_another_skill_sets_leaves_the_atk_growth_alone(knowledge, monkeypatch):
+    # The growth's condition names Back to the Abyss (relationSkillId==11); a count from skill 12 doesn't grow ATK.
+    knowledge.raw["skills"]["12"] = skill("Other", effects=[effect("SetHeroCounter", "Producer", "HeroCounterWithId(3)+1")])
+    sim, battle, hero, boss = stacking_battle(knowledge, monkeypatch)
+    battle.use_skill(hero, hero.skills[1], [])
+    assert hero.counters["hero:3"] == 1
+    assert hero.stat("attack") == pytest.approx(3000)
+    battle.use_skill(hero, hero.skills[0], [])
+    assert hero.stat("attack") == pytest.approx(3450)
+
+
+def test_an_activated_skill_leaves_its_cooldown_alone(knowledge, monkeypatch):
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    knowledge.raw["skills"]["13"] = skill("Evil's Nightmare [P]", targets=None, effects=NIGHTMARE,
+                                          description="Activates Venom skill every fifth turn.")
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    battle.record = True
+    hero.never = {"A2", "A3"}
+    for _ in range(5):
+        battle.take_turn(hero)
+    assert "activates A2 Venom" in battle.timeline[4]["events"]
+    assert hero.cooldowns.get("A2", 0) == 0
+
+
+def test_def_change_passives_follow_their_effect_id_and_kinds(knowledge, monkeypatch):
+    tied = {**HELMSMASHER, "relation": {**HELMSMASHER["relation"], "effect_id": 999}}
+    heals = {**HELMSMASHER, "relation": {**HELMSMASHER["relation"], "kinds": ["Heal"]}}
+    sim, battle, hero, boss, context = defence_battle(knowledge, monkeypatch, passives=[tied, heals])
+    battle.deal_damage({**HIT, "id": 1}, context, boss, [])
+    assert hero.damage_dealt == pytest.approx(3000 * AFTER_DEFENCE)
+    hero.damage_dealt = 0.0
+    battle.deal_damage({**HIT, "id": 999}, context, boss, [])
+    assert hero.damage_dealt == pytest.approx(3000 * rules.defence_factor(1500, 0, -0.25))
+
+
+def test_an_activated_skill_the_kit_lacks_is_reported_when_it_runs(knowledge):
+    sim, battle, hero, boss, context = one_battle(knowledge)
+    battle.activate_skill({"kind": "ActivateSkill", "target": "Producer", "activated_skill": "Nope"}, context, notes := [])
+    assert any("ActivateSkill without a skill" in item for item in sim.missing["Poisoner"])
+    assert hero.damage_dealt == 0 and not notes
+
+
+def test_a_passives_hit_leaves_the_skills_own_def_changes_alone(knowledge, monkeypatch):
+    hit = {**effect("Damage", multiplier="1*ATK"), "id": 111, "damage_params": {"defence_modifier": -0.25}}
+    tied = {**effect("ChangeDefenceModifier", "RelationTarget", "-0.25"),
+            "relation": {"effect_id": 111, "kinds": [], "phases": ["BeforeDamageCalculated"]}}
+    _, battle, hero, boss, _ = defence_battle(knowledge, monkeypatch)
+    stand_in = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Kit", 0, 0, 0, None, [hit, tied]), None, passive=True)
+    battle.deal_damage(hit, stand_in, boss, [])
+    assert hero.damage_dealt == pytest.approx(3000 * rules.defence_factor(1500, 0, -0.25))
