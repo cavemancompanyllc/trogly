@@ -314,12 +314,27 @@ def set_agent_path(path: str, home: Path | None = None) -> dict[str, Any]:
         agent = agent / AGENT_FILE_NAME
     if not agent.is_file():
         raise TroglyError(f"There is no Trogly Agent at {agent}. Give the full path to {AGENT_FILE_NAME} or its folder.")
-    config = _load_config(home)
+    config, replaced = _config_to_update(home)
     config["agent_path"] = str(agent.resolve())
     config_path = (home or instance_home()) / CONFIG_RELATIVE_PATH
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
-    return {"agent_path": config["agent_path"], "saved": True}
+    result: dict[str, Any] = {"agent_path": config["agent_path"], "saved": True}
+    if replaced:
+        result["note"] = ("data/config.json couldn't be read, so it was replaced with a new one holding only the Agent "
+                          "location. Other Trogly settings in it (such as battle recording) are back to their defaults.")
+    return result
+
+
+def _config_to_update(home: Path | None) -> tuple[dict[str, Any], bool]:
+    """The saved config to add to, and whether an unreadable one (bad JSON, or not a JSON object) is being replaced."""
+    try:
+        config = _load_config(home)
+    except ValueError:  # bad JSON or bad UTF-8 (both are ValueErrors)
+        return {}, True
+    if not isinstance(config, dict):
+        return {}, True
+    return config, False
 
 
 def configured_agent_path(home: Path | None = None) -> str:

@@ -137,6 +137,34 @@ def test_set_agent_path_accepts_the_folder_and_saves_the_exe(tmp_path, monkeypat
     assert trogly_state.configured_agent_path(tmp_path) == saved["agent_path"]
 
 
+@pytest.mark.parametrize("bad_config", ["[1, 2]", "null", '"x"', "5", '{"agent_path": "C:', "", "\udcff"])
+def test_set_agent_path_replaces_an_unreadable_config(tmp_path, monkeypatch, bad_config):
+    monkeypatch.delenv("TROGLY_AGENT_PATH", raising=False)
+    agent = tmp_path / "Trogly.Agent.exe"
+    agent.write_bytes(b"")
+    config_path = tmp_path / "data" / "config.json"
+    config_path.parent.mkdir()
+    config_path.write_bytes(bad_config.encode("utf-8", "surrogateescape"))
+    saved = trogly_state.set_agent_path(str(agent), tmp_path)
+    assert saved["saved"] is True
+    assert "replaced" in saved["note"]
+    assert json.loads(config_path.read_text(encoding="utf-8")) == {"agent_path": saved["agent_path"]}
+    assert trogly_state.configured_agent_path(tmp_path) == saved["agent_path"]
+
+
+def test_set_agent_path_keeps_other_settings_in_a_good_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("TROGLY_AGENT_PATH", raising=False)
+    agent = tmp_path / "Trogly.Agent.exe"
+    agent.write_bytes(b"")
+    config_path = tmp_path / "data" / "config.json"
+    config_path.parent.mkdir()
+    config_path.write_text(json.dumps({"journal_enabled": False, "agent_path": 5}), encoding="utf-8")
+    saved = trogly_state.set_agent_path(str(agent), tmp_path)
+    assert "note" not in saved
+    assert json.loads(config_path.read_text(encoding="utf-8")) == {"journal_enabled": False,
+                                                                    "agent_path": saved["agent_path"]}
+
+
 def test_set_agent_path_rejects_a_missing_file(tmp_path):
     with pytest.raises(TroglyError, match="no Trogly Agent"):
         trogly_state.set_agent_path(str(tmp_path / "nowhere"), tmp_path)
