@@ -112,6 +112,17 @@ def status_name(code: str) -> str:
     return f"{words} {number}%"
 
 
+def stage_boss_type_ids(stage: dict[str, Any]) -> set[int]:
+    """Type ids of a stage's boss: the enemies the game flags, else on a boss stage the strongest enemy of the last wave
+    (the game doesn't always flag the boss slot)."""
+    enemies = stage["enemies"]
+    boss_ids = {e["type_id"] for e in enemies if e["is_boss"]}
+    if stage["has_boss"] and not boss_ids and enemies:
+        last_wave = max(e["wave"] for e in enemies)
+        boss_ids = {max((e for e in enemies if e["wave"] == last_wave), key=lambda e: e["level"])["type_id"]}
+    return boss_ids
+
+
 class Knowledge:
     def __init__(self, raw: dict[str, Any], path: Path):
         self.raw = raw
@@ -231,11 +242,7 @@ class Knowledge:
         if chosen is None:
             raise TroglyError(f"{self._region_label(region)} ({shown_difficulty}) has stages 1 to {len(stages)}.")
         enemies = chosen["enemies"]
-        boss_ids = {e["type_id"] for e in enemies if e["is_boss"]}
-        if chosen["has_boss"] and not boss_ids and enemies:
-            # The game doesn't always flag the boss slot; the strongest enemy of the last wave is it.
-            last_wave = max(e["wave"] for e in enemies)
-            boss_ids = {max((e for e in enemies if e["wave"] == last_wave), key=lambda e: e["level"])["type_id"]}
+        boss_ids = stage_boss_type_ids(chosen)
         return {
             "place": self._region_label(region),
             "area": region["area"],

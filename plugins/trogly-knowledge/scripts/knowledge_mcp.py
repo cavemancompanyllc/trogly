@@ -20,6 +20,7 @@ except ImportError:
     )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import doom_tower  # noqa: E402
 import knowledge_tools  # noqa: E402
 from knowledge_tools import Knowledge, TroglyError  # noqa: E402
 
@@ -208,6 +209,34 @@ def chimera_rewards(
     Writes an HTML chest report: publish report_file with the Artifact tool as is.
     """
     return _answer(lambda: Knowledge.load().chimera_rewards(teams, difficulties, rotation, runs, keys, title=title))
+
+
+@mcp.tool()
+def doom_tower_status(refresh: bool = True, stuck: bool | None = None, reset_warning_hours: float = 72.0) -> dict[str, Any]:
+    """The player's Doom Tower, read live from the game and joined with the game's stage data: the open rotation (when
+    it started and, derived, when it ends and how long is left), per difficulty the highest floor cleared, the next
+    floor with its waves and boss, the highest boss floor already cleared (the best one to farm), the open secret
+    rooms not yet passed, and the keys held. `secret_room_advice` applies the player's strategy: don't do secret rooms
+    while still progressing; when stuck, farm the open ones (they give silver keys), then spend silver keys on the
+    highest farmable boss floor; clear open secret rooms before the rotation resets.
+
+    refresh: read the game now (needs RAID open); off, the last saved read is used. If the read fails and a saved
+    read exists, that saved read is returned with a note in `warnings`; when it describes an ended or earlier
+    rotation the recommendation is "refresh_needed" (read again with RAID open before acting). stuck: whether the
+    player is stuck on a floor; memory can't tell, so ask the player. Left empty, a tower with every difficulty
+    complete counts as stuck (`stuck_source` "tower_complete"); otherwise the advice stays "progress" unless the
+    reset warning fires. Pass false to override the complete-tower rule. reset_warning_hours: warn when the rotation
+    ends within this many hours and open rooms remain (0 or more).
+
+    Each next floor, boss floor and open secret room carries `stage_id` and `stage_number`. For its waves, kits and
+    modifiers call find_stage with location = `rotation.code` (e.g. "DoomTower2"), stage = `stage_number` and the
+    difficulty; `stage_number` is the game's stage number, not the floor or room number. A null `stage_number`
+    means the stage data has none (see `missing`). `secret_room_advice.farmable_boss_floors` maps each difficulty to
+    the highest cleared boss floor (with `floor`, `stage_id`, `stage_number`, `boss`), to null when no boss floor
+    has been cleared yet, or to {"unknown": true, "reason": ...} when the floors could not be matched to the stage
+    data. Read `missing` for anything the game or the stage data could not give: unknown is never reported as
+    none."""
+    return _answer(lambda: doom_tower.doom_tower_status(refresh=refresh, stuck=stuck, reset_warning_hours=reset_warning_hours))
 
 
 @mcp.tool()
