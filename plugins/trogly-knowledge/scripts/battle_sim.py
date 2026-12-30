@@ -23,9 +23,10 @@ from speed_tune import ONE, aura_applies, mul, to_raw
 CLAN_BOSS_REGION = 401
 CLAN_BOSS_TIERS = ["Easy", "Normal", "Hard", "Brutal", "Nightmare", "UltraNightmare"]
 CLAN_BOSS_AREA = "AllianceBoss"
-# The Demon Lord opens with its first AoE, then the second, then the stun, and repeats (A2, A3, A1 with 3-turn
-# cooldowns). Assumed from play; checked against logged fights in story #690.
-CLAN_BOSS_PRIORITY = ["A2", "A3", "A1"]
+# The Demon Lord uses its skills by slot in the order A3, A2, A1 and repeats; both AoE skills have 3-turn cooldowns.
+# The game data gives the cooldowns but no start cooldowns or order. The order was recorded every cycle on the kit
+# whose A3 is Crash Through and A2 Belittle (Crushing Force A1); other Demon Lord variants are assumed to follow it.
+CLAN_BOSS_PRIORITY = ["A3", "A2", "A1"]
 DEFAULT_BOSS_TURN_LIMIT = 300
 DEFAULT_RUNS = 10
 MAX_RUNS = 500
@@ -160,6 +161,17 @@ def is_passive_skill(skill: dict[str, Any]) -> bool:
     effects = skill.get("effects") or []
     return ("[P]" in (skill.get("name") or "") or not skill.get("targets")
             or bool(effects) and all(e.get("passive") for e in effects))
+
+
+def choosable(skill: "Skill", alive_enemies: list["Fighter"]) -> list["Fighter"]:
+    """The living enemies a skill can choose as its target. Veil and Perfect Veil (Invisible kind) keep their holder
+    from being chosen by an AliveEnemies skill; AliveEnemiesIncludeInvisible and AllEnemies ignore them. In recorded
+    Clan Boss fights the Demon Lord never chose a champion under Perfect Veil, for its single-target Stun nor as the
+    named target of its AoE skills, while its AoE hits and debuffs still landed on him. With every enemy hidden, any of
+    them can be chosen (assumed: no recorded fight had all hidden)."""
+    if skill.targets != "AliveEnemies":
+        return alive_enemies
+    return [e for e in alive_enemies if not e.has("Invisible")] or alive_enemies
 
 
 def status_family(name: str) -> str:
@@ -519,6 +531,7 @@ class Battle:
         if skill.targets in ENEMY_SKILL_TARGETS:
             if not alive_enemies:
                 return None
+            alive_enemies = choosable(skill, alive_enemies)
             # Champions hit the boss; the boss scores each living enemy with the Clever brain.
             return alive_enemies[0] if not actor.is_boss else self.clever_target(actor, skill, alive_enemies)
         if skill.targets in ALLY_SKILL_TARGETS:
@@ -1936,12 +1949,16 @@ def summarize_deaths(results: list[dict[str, Any]]) -> dict[str, Any]:
 def assumptions(sim: Simulator) -> list[str]:
     notes = [
         "Turn order, damage, DEF, hit types, and resist chances follow the game's code (build 2026-10-19).",
-        "The Demon Lord uses A2, A3, A1 in turn and picks targets with the Clever brain (damage as a share of HP, affinity, kills, debuffs); the fight ends after its "
+        "The Demon Lord uses A3, A2, A1 in turn (the order of recorded fights; the game data has no start cooldowns) "
+        "and picks targets with the Clever brain (damage as a share of HP, affinity, kills, debuffs); the fight ends after its "
         f"{DEFAULT_BOSS_TURN_LIMIT}th turn or when the team is dead. Assumed until checked against logged fights.",
         "Stat buffs and debuffs change the stat by their share of the champion's battle stat (measured for SPD).",
         "Weaken, Strengthen, and other damage-multiplying statuses use each status's own formula from the game and "
         "multiply the hit's base value (game code). Freeze, Invisible against AoE, Stone Skin, and Petrification reduce "
         "damage as the game's DamageReductionByStatusEffects does.",
+        "A skill aimed at living enemies (AliveEnemies) doesn't choose a target under Veil or Perfect Veil; its AoE hits "
+        "and debuffs still land on them (recorded Clan Boss fights). With every enemy hidden it chooses among all of "
+        "them (assumed).",
         "Poison is 5% or 2.5% of max HP and HP Burn 3% at the start of the holder's turn, before the boss's damage caps.",
         "Activating Poison (DetonateContinuousDamage) deals each Poison's remaining ticks at once, capped as one, and "
         "removes them, credited to the placer of the oldest Poison (recorded Clan Boss fights). A gate the skill text "

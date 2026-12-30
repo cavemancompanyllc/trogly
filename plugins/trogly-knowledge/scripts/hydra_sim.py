@@ -483,6 +483,7 @@ class HydraBattle(Battle):
         alive = [e for e in enemies if e.alive]
         if not alive:
             return None
+        alive = sim_core.choosable(skill, alive)
         if actor.side == "enemy":
             # Heads score champions with the shared Clever brain (Battle.clever_target).
             return self.clever_target(actor, skill, alive)

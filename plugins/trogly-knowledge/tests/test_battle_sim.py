@@ -176,7 +176,7 @@ def test_the_same_seed_plays_the_same_battle(knowledge):
 
 def test_the_boss_opens_with_its_aoes_then_stuns(knowledge):
     turns = [entry["skill"] for entry in simulate(knowledge, runs=1)["timeline"] if entry["who"] == "Demon Lord"]
-    assert turns[:6] == ["A2 Flesh Wither", "A3 Dark Nova", "A1 Crushing Force"] * 2
+    assert turns[:6] == ["A3 Dark Nova", "A2 Flesh Wither", "A1 Crushing Force"] * 2
 
 
 def test_boss_damage_caps_apply_to_poison(knowledge):
@@ -214,8 +214,8 @@ def test_what_isnt_modelled_is_listed(knowledge):
 def test_gathering_fury_raises_the_bosses_damage_from_turn_10(knowledge):
     timeline = simulate(knowledge, team=("Tank",), runs=1, boss_turn_limit=13)["timeline"]
     nova = {entry["turn"]: entry for entry in timeline if entry["who"] == "Demon Lord" and entry["skill"] == "A3 Dark Nova"}
-    early = int(nova[2]["events"][0].split()[-1])
-    late = int(nova[11]["events"][0].split()[-1])
+    early = int(nova[1]["events"][0].split()[-1])
+    late = int(nova[13]["events"][0].split()[-1])
     assert late > early * 1.9
 
 
@@ -824,6 +824,65 @@ def test_the_clever_brain_prefers_a_kill_then_low_hp_and_debuffs_and_skips_a_was
     a.statuses.append(battle_sim.Status("Unkillable", 1, a, True))
     assert battle.clever_score(a, skill, a) == pytest.approx(10 + 150 + 75 - 250)
     assert battle.clever_target(a, skill, [a, b]) is b
+
+
+def veil_battle(knowledge):
+    sim = battle_sim.Simulator(knowledge, STATE)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    a, b, boss = sim.fresh_copy(sim.team_fighters([{"champion": "Tank"}, {"champion": "Poisoner"}])
+                                + [sim.boss_fighter(stage, None)])
+    battle = battle_sim.Battle(sim, [a, b, boss], 1, record=False)
+    battle.potential_damage = lambda actor, s, target: 100.0
+    for f in (a, b):
+        f.stats["health"] = f.hp = 1000.0
+        f.affinity = None
+    return battle, a, b, boss
+
+
+def test_a_skill_aimed_at_alive_enemies_skips_a_hidden_champion(knowledge):
+    battle, a, b, boss = veil_battle(knowledge)
+    stun = battle_sim.Skill("A1", "Crush", 0, 0, 0, "AliveEnemies", [effect("Damage", "Target", "1*ATK")])
+    # The Clever brain would take b (debuffed); under Perfect Veil or Veil it takes a instead.
+    b.statuses.append(battle_sim.Status("DecreaseDefence60", 2, a, False))
+    assert battle.pick_target(boss, stun, [boss], [a, b]) is b
+    b.statuses.append(battle_sim.Status("Invisible2", 2, b, True))
+    assert battle.pick_target(boss, stun, [boss], [a, b]) is a
+    b.statuses[-1] = battle_sim.Status("Invisible1", 2, b, True)
+    assert battle.pick_target(boss, stun, [boss], [a, b]) is a
+    # Skills that name hidden enemies as fair targets, or all enemies, still take b.
+    seeing = battle_sim.Skill("A1", "Crush", 0, 0, 0, "AliveEnemiesIncludeInvisible", [effect("Damage", "Target", "1*ATK")])
+    assert battle.pick_target(boss, seeing, [boss], [a, b]) is b
+    every = battle_sim.Skill("A1", "Crush", 0, 0, 0, "AllEnemies", [effect("Damage", "Target", "1*ATK")])
+    assert battle.pick_target(boss, every, [boss], [a, b]) is b
+    # With every enemy hidden, the brain chooses among all of them.
+    a.statuses.append(battle_sim.Status("Invisible2", 2, a, True))
+    assert battle.pick_target(boss, stun, [boss], [a, b]) is b
+
+
+def test_aoe_hits_and_their_debuff_still_land_on_a_hidden_champion(knowledge):
+    battle, a, b, boss = veil_battle(knowledge)
+    a.statuses.append(battle_sim.Status("Invisible2", 2, a, True))
+    for f in (a, b):
+        f.stats["health"] = f.hp = 1e9
+    second = {**effect("Damage", "AllEnemies", "1*ATK"), "id": 72}
+    debuff = {**effect("ApplyDebuff", "RelationTarget", statuses=[("DecreaseAttack25", 2)], chance=1),
+              "relation": {"effect_id": 72, "kinds": [], "phases": ["AfterDamageDealt"]}}
+    # Unresistable, so the debuff's reach and not the RES roll is under test.
+    belittle = battle_sim.Skill("A2", "Belittle", 0, 3, 0, "AliveEnemies",
+                                [effect("Damage", "AllEnemies", "2*ATK"), second, debuff],
+                                description="This debuff cannot be resisted.")
+    battle.use_skill(boss, belittle, [])
+    assert a.hp < 1e9 and b.hp < 1e9
+    assert a.has("DecreaseAttack") and b.has("DecreaseAttack")
+
+
+def test_a_champion_does_not_choose_a_hidden_enemy(knowledge):
+    battle, a, b, boss = veil_battle(knowledge)
+    bite = battle_sim.Skill("A1", "Bite", 0, 0, 0, "AliveEnemies", [effect("Damage", "Target", "1*ATK")])
+    a.statuses.append(battle_sim.Status("Invisible2", 2, a, True))
+    assert battle.pick_target(boss, bite, [boss], [a, b]) is b
+    # The same holds from the team's side: the first living enemy that isn't hidden.
+    assert battle.pick_target(a, bite, [a, b], [a, b]) is b
 
 
 # Area bonuses (observatory): the account holds the level, the knowledge file the value per level.

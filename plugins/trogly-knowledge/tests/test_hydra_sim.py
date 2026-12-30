@@ -414,6 +414,29 @@ def test_mischief_sends_single_target_attacks_to_another_head(knowledge):
     assert battle.pick_target(hero, aoe, [hero], [decay, torment]) is torment
 
 
+def test_a_head_does_not_choose_a_hidden_champion(knowledge):
+    sim = hydra_sim.HydraSimulator(knowledge, STATE)
+    heads = sim.head_fighters(sim.hydra_stage("Normal", None)["stage"])
+    tank, poisoner, decay, torment = sim.fresh_copy(sim.team_fighters(team("Tank", "Poisoner")) + heads)
+    battle = hydra_sim.HydraBattle(sim, [tank, poisoner, decay, torment], 1, record=False, focus=[])
+    battle.potential_damage = lambda actor, s, target: 100.0
+    for f in (tank, poisoner):
+        f.stats["health"] = f.hp = 1000.0
+        f.affinity = None
+    jaws = battle_sim.Skill("A1", "Jaws", 2601, 0, 0, "AliveEnemies", [effect("Damage", "Target", "0.5*ATK")])
+    # The Clever brain would take the debuffed Poisoner; under Perfect Veil it takes the Tank instead.
+    poisoner.statuses.append(battle_sim.Status("DecreaseDefence60", 2, tank, False))
+    assert battle.pick_target(torment, jaws, [decay, torment], [tank, poisoner]) is poisoner
+    poisoner.statuses.append(battle_sim.Status("Invisible2", 2, poisoner, True))
+    assert battle.pick_target(torment, jaws, [decay, torment], [tank, poisoner]) is tank
+    # A skill that names hidden enemies as fair targets still takes the Poisoner.
+    seeing = battle_sim.Skill("A1", "Jaws", 2601, 0, 0, "AliveEnemiesIncludeInvisible", jaws.effects)
+    assert battle.pick_target(torment, seeing, [decay, torment], [tank, poisoner]) is poisoner
+    # With every champion hidden, the head chooses among all of them.
+    tank.statuses.append(battle_sim.Status("Invisible2", 2, tank, True))
+    assert battle.pick_target(torment, jaws, [decay, torment], [tank, poisoner]) is poisoner
+
+
 def test_hydra_counts_the_hydra_area_bonus(knowledge):
     knowledge.raw["area_bonuses"] = {"Hydra": {"Speed": [{"value": 2 * n, "absolute": True} for n in range(1, 11)]}}
     state = {**STATE, "area_bonuses": {"Hydra": {"Speed": 10}, "AllianceBoss": {"Speed": 1}}}
