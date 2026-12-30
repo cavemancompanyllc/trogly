@@ -972,15 +972,16 @@ REFLECT_CAP = passive("ChangeDamageMultiplier", "Owner", "-(DMG_MUL-75000)",
 BOSS_HIT = {"kind": "Damage", "target": "Target", "multiplier": "1*ATK", "id": 9901}
 
 
-def guarded_battle(knowledge, monkeypatch, team=("Tank", "Guardian"), guard=None):
-    """The team and the boss, built from the knowledge file: the Guardian has the guard passives; the boss caps reflected
-    damage that scales by its HP at 75,000. No damage roll, and rolls of 0.99 (no crits, no 30% procs)."""
+def guarded_battle(knowledge, monkeypatch, team=("Tank", "Guardian"), guard=None, text=""):
+    """The team and the boss, built from the knowledge file: the Guardian has the guard passives (its skill text ends
+    with `text`); the boss caps reflected damage that scales by its HP at 75,000. No damage roll, and rolls of 0.99 (no
+    crits, no 30% procs)."""
     monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
     monkeypatch.setattr(rules, "is_resisted", lambda accuracy, resistance, rng: False)
     knowledge.raw["skills"]["41"] = skill("Smash", effects=[effect("Damage", multiplier="1*ATK")])
     knowledge.raw["skills"]["42"] = skill("Stoneguard [P]", targets=None, effects=guard if guard is not None else GUARD,
                                           description="If there are multiple Champions on the team with this skill, "
-                                                      "only one will activate.")
+                                                      "only one will activate. " + text)
     knowledge.raw["skills"]["908"] = skill("Reflect cap", targets=None, effects=[REFLECT_CAP])
     guardian_type = champion_type(4, "Guardian", [41, 42], rarity="Epic")
     knowledge.raw["champion_types"].append(guardian_type)
@@ -1485,3 +1486,293 @@ def test_a_damage_count_on_a_random_enemy_hits_one_target_that_many_times(knowle
     battle.apply_effect(effect("Damage", "RandomEnemy", "1*ATK", count=2),
                         battle_sim.SkillContext(hero, hero.skills[0], medic), [hero], [medic, tank], [])
     assert len(hits) == 2 and len(set(hits)) == 1
+
+
+# Damage the boss deals: cuts on the receiving side, stat decreases, counters, and hit types taken away
+
+
+def test_a_negated_owner_check_marks_a_cut_on_damage_taken(knowledge, monkeypatch):
+    # Blastproof's shape: "!isOwnerProduceRelatedEffect" is about damage its owner takes, not damage it deals.
+    cut = passive("ChangeDamageMultiplier", "Owner", "-0.05*DMG_MUL",
+                  "ownerIsRelatedEffectTarget&&!isOwnerProduceRelatedEffect", "BeforeDamageCalculated")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[cut])
+    assert boss_hits(battle, fighters, "Guardian")[0] == pytest.approx(1000 * 0.95 * rules.defence_factor(1500))
+
+
+ABYSS_TEXT = ("Attacks 1 enemy 2 times. Each hit decreases the target's ATK by 5% (stacks up to 25%). Each hit also "
+              "increases this Champion's ATK by 5% (stacks up to 50%).")
+
+
+def abyss_battle(knowledge, text=ABYSS_TEXT, multiplier="0.05*TRG_B_ATK"):
+    """The Poisoner's A1 hits twice and takes `multiplier` of the boss's stat per hit; the boss's base ATK is 1,000."""
+    knowledge.raw["skills"]["11"] = skill("Abyss", description=text, effects=[
+        {**effect("Damage", multiplier="1*ATK", count=2), "id": 111},
+        {**effect("DestroyStats", "RelationTarget", multiplier),
+         "relation": {"effect_id": 111, "kinds": [], "phases": ["AfterDamageDealt"]}}])
+    return one_battle(knowledge)
+
+
+def test_each_hit_takes_its_share_of_the_targets_base_stat_up_to_the_texts_cap(knowledge):
+    sim, battle, hero, boss, _ = abyss_battle(knowledge)
+    battle.use_skill(hero, hero.skills[0], [])
+    assert boss.stats["attack"] == pytest.approx(900)  # two hits, 5% of the base 1,000 each
+    assert boss.stat("attack") == pytest.approx(900)
+    battle.use_skill(hero, hero.skills[0], [])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert boss.stats["attack"] == pytest.approx(750)  # stops at 25%, the ATK sentence's cap (not the 50%)
+    assert "Poisoner" not in sim.missing
+
+
+def test_a_stat_decrease_without_a_cap_in_its_text_is_reported_not_guessed(knowledge):
+    sim, battle, hero, boss, _ = abyss_battle(knowledge, text="Attacks 1 enemy 2 times. Decreases the target's ATK.")
+    battle.use_skill(hero, hero.skills[0], [])
+    assert boss.stats["attack"] == pytest.approx(1000)
+    assert any("DestroyStats" in item for item in sim.missing["Poisoner"])
+
+
+SINS_TEXT = "All allies receive 1% less damage for each turn taken by enemies and allies (stacks up to 15%)."
+SINS = [
+    passive("SetSpecificHeroCounter", "AllAllies", "TargetCounterWithId(Skill4Turns_Counter)+1", phase="AfterTurnStarted",
+            kinds=(), effect_no=42),
+    passive("ChangeDamageMultiplier", "RelationTarget", "-0.01*DMG_MUL*TargetCounterWithId(Skill4Turns_Counter)",
+            "!relationProducerIsAlly", "BeforeDamageCalculated", effect_no=41),
+]
+
+
+def turns_start(battle, fighters, turns):
+    for _ in range(turns):
+        for fighter in fighters.values():
+            battle.fire(fighter, battle_sim.TURN_START_PHASES, [])
+
+
+def test_a_turn_counter_cuts_the_damage_every_ally_takes(knowledge, monkeypatch):
+    # For My Sins: every turn's start adds 1 to each ally's counter; a hit on any ally loses 1% per count.
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=SINS, text=SINS_TEXT)
+    turns_start(battle, fighters, 3)
+    assert fighters["Tank"].counters == {"Skill4Turns_Counter": 3}
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 0.97)
+
+
+def test_a_cut_that_grows_with_a_count_stops_at_the_texts_cap(knowledge, monkeypatch):
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=SINS, text=SINS_TEXT)
+    turns_start(battle, fighters, 40)
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 0.85)
+
+
+@pytest.mark.parametrize("text", [
+    # Overlay / Wrath of the Slain: the cap is a sentence of its own after the damage sentence.
+    "All allies receive 1% less damage for each turn taken. Stacks up to 15%.",
+    # Sky Rupture: DMG, not "damage".
+    "Decreases the DMG all allies take by 1% for each turn (stacks up to 15%).",
+    # Great Purge: C. DMG, then the cap as a sentence of its own.
+    "All allies take 1% less C. DMG for each turn taken. Stacks up to 15%.",
+    # A capital letter's full stop doesn't end the sentence: the damage word before "C." holds for the cap after it.
+    "All allies receive 1% less damage from C. RATE hits for each turn (stacks up to 15%).",
+    # The cap after a blank line still belongs to the damage sentence.
+    "All allies receive 1% less damage for each turn taken. \r\n\r\nStacks up to 15%.",
+    # "DEF." ends a sentence (only a lone capital's full stop doesn't): the DEF cap isn't the damage sentence's.
+    "All allies receive 1% less damage for each turn (stacks up to 15%) and gain DEF. DEF stacks up to 50%.",
+])
+def test_a_damage_cap_is_read_from_the_texts_damage_sentence_in_every_wording(knowledge, monkeypatch, text):
+    sim, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=SINS, text=text)
+    turns_start(battle, fighters, 40)
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 0.85)
+    assert not any("stacking cap" in item for item in sim.missing.get("Guardian", []))
+
+
+def test_a_teammates_change_tied_to_its_own_effect_ignores_a_hit_on_an_ally(knowledge, monkeypatch):
+    tied = {**SINS[1], "multiplier": "-0.5*DMG_MUL", "relation": {"effect_id": 77, "kinds": [], "phases": []}}
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[tied])
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT)
+
+
+def test_a_bare_counter_reset_clears_only_the_counters_its_skill_names(knowledge, monkeypatch):
+    # The reset's skill names Skill4Turns_Counter only: a counter with a longer id (Skill40...) or another name stays.
+    reset = passive("SetSpecificHeroCounter", "Owner", "0", phase="HeroDead", kinds=(), effect_no=43)
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[SINS[0], reset], text=SINS_TEXT)
+    guardian = fighters["Guardian"]
+    guardian.counters = {"Skill4Turns_Counter": 7, "Skill4Immune_Counter": 1, "Skill40Turns_Counter": 2}
+    battle.fire(guardian, battle_sim.DEATH_PHASES, [], kinds={"Damage"}, other=guardian, as_target=True)
+    assert guardian.counters == {"Skill4Immune_Counter": 1, "Skill40Turns_Counter": 2}
+
+
+def test_a_counter_set_on_the_attacker_reads_the_attackers_counter(knowledge, monkeypatch):
+    # Losan's shape: a hit on the owner adds 1 to the attacker's counter only while that counter is 0.
+    mark = passive("SetSpecificHeroCounter", "RelationProducer", "TargetCounterWithId(Hero4_Counter)+1",
+                   "ownerIsRelatedEffectTarget&&!relationProducerIsAlly&&TargetCounterWithId(Hero4_Counter)==0")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[mark])
+    fighters["Guardian"].counters = {"Hero4_Counter": 5}
+    boss_hits(battle, fighters, "Guardian")
+    boss_hits(battle, fighters, "Guardian")
+    assert fighters["Demon Lord"].counters == {"Hero4_Counter": 1}
+    assert fighters["Guardian"].counters == {"Hero4_Counter": 5}
+
+
+def test_a_cut_per_hit_from_the_same_dealer_counts_earlier_hits_up_to_the_texts_cap(knowledge, monkeypatch):
+    # Delay Death: 0.75% less per hit already taken from that enemy, up to 6%.
+    delay = passive("ChangeDamageMultiplier", "Owner", "-(0.0075*sameRelationProducerDamageCount)*DMG_MUL",
+                    "ownerIsRelatedEffectTarget&&!isOwnerProduceRelatedEffect", "BeforeDamageCalculated")
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[delay],
+                                         text="Damage reduction stacks up to 6% for each enemy.")
+    full = 1000 * rules.defence_factor(1500)
+    assert boss_hits(battle, fighters, "Guardian")[0] == pytest.approx(full)
+    assert boss_hits(battle, fighters, "Guardian")[0] == pytest.approx(full * 0.9925)
+    for _ in range(10):
+        boss_hits(battle, fighters, "Guardian")
+    assert boss_hits(battle, fighters, "Guardian")[0] == pytest.approx(full * 0.94)
+
+
+def test_a_set_skill_counts_once_per_complete_set(knowledge, monkeypatch):
+    # Defiant's 2-piece -15% from AoE, times sameSkillCount: 4 pieces are two sets.
+    knowledge.raw["set_skills"] = {"Def": [{"pieces": 2, "skill_id": 600002}]}
+    knowledge.raw["skills"]["600002"] = skill("Stalwart", targets=None, effects=[
+        passive("ChangeDamageMultiplier", "Owner", "-0.15*DMG_MUL*sameSkillCount", "ownerIsRelatedEffectTarget",
+                "BeforeDamageCalculated")])
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[])
+    sim = battle.sim
+    tank_record = json.loads(json.dumps(sim.roster_champion("Tank")))
+    tank_record["calculated_stats"]["sets"] = [
+        {"set": "Def", "name": "Defiant", "pieces": 4, "active": True, "series": False, "skill_effect": True}]
+    fighters["Tank"].passives = sim.set_passives(tank_record)
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 0.7)
+
+
+NO_CRIT = passive("ExcludeHitType", "Owner",
+                  condition="ownerIsRelatedEffectTarget&&!relationProducerIsAlly&&(relationProducerRaceId==Corrupted_Race)"
+                            "||(relationProducerIsBoss)||(relationProducerIsMinion)",
+                  phase="AfterDamageContextCreated")
+NO_CRIT_TEXT = "Enemies from the Corrupted Alliance, Bosses and minions cannot land a critical hit on this Champion."
+
+
+def test_a_passive_that_takes_crits_away_holds_for_every_boss_hit_while_its_owner_lives(knowledge, monkeypatch):
+    # Evil's Nightmare's condition, read as the game reads it: "...||relationProducerIsBoss||..." holds for a boss's
+    # hit on any of its owner's team, and the race it can't read doesn't matter then.
+    sim, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[NO_CRIT], text=NO_CRIT_TEXT)
+    fighters["Demon Lord"].stats["critical_chance"] = 1.0
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT)
+    assert boss_hits(battle, fighters, "Guardian")[0] == pytest.approx(1000 * rules.defence_factor(1500))
+    fighters["Guardian"].alive = False
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 1.5)
+    assert "Guardian" not in sim.missing
+
+
+def test_champions_hit_the_boss_normally_beside_a_passive_that_takes_boss_crits_away(knowledge, monkeypatch):
+    # The same condition on a champion's own hit: no part holds, and no champion is a minion, so nothing is reported.
+    sim, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[NO_CRIT], text=NO_CRIT_TEXT)
+    tank, boss = fighters["Tank"], fighters["Demon Lord"]
+    tank.stats["critical_chance"] = 1.0
+    notes = []
+    battle.deal_damage(BOSS_HIT, battle_sim.SkillContext(tank, tank.skills[0], boss), boss, notes)
+    assert notes[0].startswith("crit Demon Lord")
+    assert "Guardian" not in sim.missing
+
+
+def test_a_hit_type_passive_whose_text_names_no_hit_type_is_reported(knowledge, monkeypatch):
+    sim, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[NO_CRIT])
+    fighters["Demon Lord"].stats["critical_chance"] = 1.0
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 1.5)
+    assert any("ExcludeHitType" in item for item in sim.missing["Guardian"])
+
+
+def test_without_crits_the_whole_roll_goes_to_the_next_hit_type():
+    constants, _ = rules.gameplay_constants({})
+    rng = random.Random()
+    rng.random = lambda: 0.1
+    assert rules.hit_type(1, 0.15, rng, constants) == rules.CRITICAL
+    assert rules.hit_type(1, 0.15, rng, constants, can_crit=False) == rules.CRUSHING
+    assert rules.hit_type(0, 1.0, rng, constants, can_crit=False) == rules.NORMAL
+
+
+def test_a_percent_debuff_takes_its_share_of_the_stat_before_a_stat_decrease(knowledge):
+    sim, battle, hero, boss, _ = abyss_battle(knowledge)
+    for _ in range(3):
+        battle.use_skill(hero, hero.skills[0], [])
+    boss.statuses.append(battle_sim.Status("DecreaseAttack25", 2, hero, False))
+    assert boss.stat("attack") == pytest.approx(500)  # 1,000 less 25% destroyed less 25% of the 1,000: they add
+
+
+def test_each_hits_stat_decrease_lands_before_the_skills_next_hit(knowledge, monkeypatch):
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    sim, battle, hero, boss, _ = abyss_battle(knowledge, "Attacks 1 enemy 2 times. Each hit decreases the target's DEF "
+                                                         "by 5% (Stacks up to 30%).", "0.05*TRG_B_DEF")
+    hero.stats["critical_chance"] = 0.0
+    battle.use_skill(hero, hero.skills[0], [])
+    assert boss.stats["defence"] == pytest.approx(1350)
+    first, second = 3000 * rules.defence_factor(1500), 3000 * rules.defence_factor(1425)
+    assert hero.damage_dealt == pytest.approx(first + second)
+
+
+def test_an_active_skills_hit_type_exclusion_is_reported(knowledge):
+    knowledge.raw["skills"]["11"] = skill("Judgment", effects=[effect("Damage", multiplier="1*ATK"),
+                                                               effect("ExcludeHitType", "Owner")])
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    battle.use_skill(hero, hero.skills[0], [])
+    assert any("ExcludeHitType" in item for item in sim.missing["Poisoner"])
+
+
+def test_a_skill_with_two_hit_type_exclusions_is_reported_and_keeps_crits(knowledge, monkeypatch):
+    # Two exclusions under a text naming only crits: which effect takes them away isn't in the data.
+    own = passive("ExcludeHitType", "Owner", condition="relationProducerId==producerId", phase="AfterDamageContextCreated")
+    sim, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[NO_CRIT, own], text=NO_CRIT_TEXT)
+    fighters["Demon Lord"].stats["critical_chance"] = 1.0
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 1.5)
+    assert any("ExcludeHitType" in item for item in sim.missing["Guardian"])
+
+
+def test_a_hit_type_exclusion_whose_text_also_names_another_hit_type_is_reported(knowledge, monkeypatch):
+    # Demon Slayer's text: no crits on its owner, and no weak hits of its own; one effect can't be tied to either.
+    text = NO_CRIT_TEXT + " This Champion cannot land weak hits on Bosses."
+    sim, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[NO_CRIT], text=text)
+    fighters["Demon Lord"].stats["critical_chance"] = 1.0
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 1.5)
+    assert any("ExcludeHitType" in item for item in sim.missing["Guardian"])
+
+
+def test_a_text_cap_on_something_other_than_damage_does_not_cap_a_damage_change(knowledge, monkeypatch):
+    # By Fire Be Healed's shape: the text's only cap is on MAX HP, so the count-based cut runs uncapped and is reported.
+    sim, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=SINS,
+                                           text="Each turn increases this Champion's MAX HP by 5% (stacks up to 25%).")
+    turns_start(battle, fighters, 40)
+    assert boss_hits(battle, fighters, "Tank")[0] == pytest.approx(TANK_HIT * 0.6)
+    assert any("stacking cap" in item for item in sim.missing["Guardian"])
+
+
+def test_a_set_skill_dealing_more_damage_counts_once_per_complete_set(knowledge, monkeypatch):
+    # Zeal's shape: +3% damage per 25% HP left, times sameSkillCount; 4 pieces of a 2-piece set at full HP is +24%.
+    knowledge.raw["set_skills"] = {"Zeal": [{"pieces": 2, "skill_id": 600003}]}
+    knowledge.raw["skills"]["600003"] = skill("Zeal", targets=None, effects=[
+        passive("ChangeDamageMultiplier", "Owner", "(DMG_MUL*HP_PERC/0.25*0.03)*sameSkillCount",
+                "isOwnerProduceRelatedEffect&&!relationTargetIsAlly", "BeforeDamageCalculated")])
+    monkeypatch.setattr(rules, "damage_roll", lambda rng: 1.0)
+    sim, battle, hero, boss, context = one_battle(knowledge)
+    hero.stats["critical_chance"] = 0.0
+    record = json.loads(json.dumps(sim.roster_champion("Poisoner")))
+    record["calculated_stats"]["sets"] = [
+        {"set": "Zeal", "name": "Zeal", "pieces": 4, "active": True, "series": False, "skill_effect": True}]
+    hero.passives = sim.set_passives(record)
+    battle.deal_damage(HIT, context, boss, [])
+    assert hero.damage_dealt == pytest.approx(3000 * 1.24 * AFTER_DEFENCE)
+
+
+def test_a_part_on_a_phase_that_is_not_simulated_is_named_with_its_phase(knowledge, monkeypatch):
+    reset = passive("SetSpecificHeroCounter", "AllAllies", "0", phase="RoundFinished", kinds=())
+    sim, _, _ = guarded_battle(knowledge, monkeypatch, guard=[SINS[0], reset], text=SINS_TEXT)
+    assert "passive Stoneguard [P]: SetSpecificHeroCounter on RoundFinished (that phase isn't simulated)" in \
+        sim.missing["Guardian"]
+
+
+def test_when_neither_side_can_be_read_both_names_are_reported():
+    with pytest.raises(formula.Unsupported) as raised:
+        formula.run("first||second", Values())
+    assert raised.value.name == "first, second"
+
+
+def test_and_or_skip_a_side_they_cannot_read_only_when_the_other_side_decides():
+    values = Values(known=1, zero=0)
+    assert formula.run("unknown||known", values) == 1.0
+    assert formula.run("unknown&&zero", values) == 0.0
+    assert formula.run("zero&&unknown", values) == 0.0
+    with pytest.raises(formula.Unsupported):
+        formula.run("unknown||zero", values)
+    with pytest.raises(formula.Unsupported):
+        formula.run("unknown&&known", values)

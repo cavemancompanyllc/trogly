@@ -97,11 +97,14 @@ def defence_factor(defence: float, flat_ignore: float = 0.0, defence_modifier: f
 
 
 def hit_type(relation: int, crit_chance: float, rng: random.Random, constants: dict[str, float],
-             can_glance: bool = True, can_crush: bool = True) -> str:
+             can_glance: bool = True, can_crush: bool = True, can_crit: bool = True) -> str:
     """DamageCalculator.CalculateHitType (0x182D86020): one roll decides the hit.
 
     Glance is checked first (only on a disadvantage), then crit (an advantage adds critical_hit_chance_advantage), then
-    crush (only on an advantage). A chance of 100% or more always hits; otherwise the roll must be under it.
+    crush (only on an advantage). A chance of 100% or more always hits; otherwise the roll must be under it. A hit type
+    taken away (`can_crit` False: ExcludeHitType) drops out of the roll, so the next check gets the whole roll: in
+    recorded Clan Boss fights without boss crits, about half the Demon Lord's hits on a champion it had an advantage on
+    were crushing (crushing_hit_chance 50%), not the 20% left over after a 30% crit.
     """
     roll = rng.random()
 
@@ -111,7 +114,7 @@ def hit_type(relation: int, crit_chance: float, rng: random.Random, constants: d
     if relation == -1 and can_glance and hits(constants["glancing_hit_chance"]):
         return GLANCING
     crit = crit_chance + (constants["critical_hit_chance_advantage"] if relation == 1 else 0)
-    if hits(crit):
+    if can_crit and hits(crit):
         return CRITICAL
     if relation == 1 and can_crush and hits(constants["crushing_hit_chance"]):
         return CRUSHING

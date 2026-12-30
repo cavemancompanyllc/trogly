@@ -98,10 +98,11 @@ IMMUNITY_WORDS = {
 SUPPORTED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "Heal", "Revive", "IncreaseStamina", "ReduceStamina", "ExtraTurn",
                    "RemoveDebuff", "RemoveBuff", "ReduceCooldown", "IncreaseCooldown", "ChangeDamageMultiplier",
                    "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects", "ActionForVisualization",
-                   "ChangeCalculatedDamage", "PassiveReflectDamage", "DetonateContinuousDamage"}
+                   "ChangeCalculatedDamage", "PassiveReflectDamage", "DetonateContinuousDamage", "DestroyStats",
+                   "SetSpecificHeroCounter", "ExcludeHitType"}
 # Passive effects that do something when set off (the rest change damage or block effects, handled where those happen).
 TRIGGERED_KINDS = SUPPORTED_KINDS - {"ChangeDamageMultiplier", "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects",
-                                     "ActionForVisualization", "ChangeCalculatedDamage"}
+                                     "ActionForVisualization", "ChangeCalculatedDamage", "ExcludeHitType"}
 # Battle phases (BattlePhaseId) a passive's relation names, grouped by the moment the simulator sets them off.
 HIT_PHASES = {"AfterDamageCalculated", "AfterFinalDamageCalculated", "BeforeDamageDealt", "AfterDamageDealt",
               "AfterHealthReduced", "HealthReduced", "AfterEffectProcessedOnTarget", "AfterEffectProcessed",
@@ -142,9 +143,111 @@ ACTIVATION_GATE = re.compile(r"activates all \[Poison\] debuffs on [^.]*?under (
 POISON_SENSITIVITY_KIND = "IncreasePoisoning"
 
 
+# A condition that asks whether the passive's owner caused the hit (the name itself, not its negation): a change the
+# owner makes to damage it deals. Blastproof's "!isOwnerProduceRelatedEffect" is about damage its owner takes.
+OUTGOING_MARK = re.compile(r"(?<![!\w])isOwnerProduceRelatedEffect(?!\w)")
+# A cap only the skill text carries ("(stacks up to 15%)"): the counters and counts in the effect data have none.
+STACK_CAP = re.compile(r"stacks up to (\d+)%", re.IGNORECASE)
+# A damage change that grows with a count (TargetCounterWithId, sameRelationProducerDamageCount, DEBUFF_COUNT, ...).
+COUNT_MARK = re.compile(r"Count|_COUNT")
+# Sentence ends in skill text: a full stop not inside a number (0.75%), or a line break.
+# Not after a lone capital letter either: "C. DMG" is one sentence, but "... DEF." ends one.
+TEXT_SENTENCE = re.compile(r"(?<!\d)(?<!\b[A-Z])\.(?!\d)|[\r\n]+")
+# A sentence about damage: "damage", "DMG", "C. DMG".
+DAMAGE_WORD = re.compile(r"\bdamage\b|\bDMG\b", re.IGNORECASE)
+# DestroyStats: the text sentence that names the stat a skill decreases and its cap ("Each hit decreases the target's
+# ATK by 5% (stacks up to 25%)"); the effect data has the per-hit amount (0.05*TRG_B_ATK) but no cap.
+DESTROY_TEXT = re.compile(r"decreases the (?:target|enemy)\S* (ATK|DEF|SPD|ACC|RES) by \d+%[^.]*?stacks up to (\d+)%",
+                          re.IGNORECASE)
+DESTROY_STAT = re.compile(r"(?<![A-Z_])TRG_B_([A-Z]+)")
+# ExcludeHitType: the hit type it takes away is only in the skill text ("Bosses ... cannot land a critical hit on this
+# Champion").
+NO_CRIT_TEXT = re.compile(r"cannot (?:land|inflict) (?:a )?critical hits?", re.IGNORECASE)
+COUNTER_NAME = re.compile(r"TargetCounterWithId\((\w+)\)")
+OTHER_HIT_TEXT = re.compile(r"\b(?:weak|strong|glancing|crushing|normal) hits?\b", re.IGNORECASE)
+
+
+def stack_cap(description: str | None) -> float | None:
+    """The share a skill's text caps a damage change's stacking at: the one cap in a sentence about damage ("All allies
+    receive 1% less damage ... (stacks up to 15%)", "Damage reduction stacks up to 6% for each enemy"). None when no
+    sentence, or more than one, is about damage: a cap on MAX HP or DEF (By Fire Be Healed) isn't the damage change's.
+    A sentence that starts with the cap ("... 5% for each dead ally. Stacks up to 10%.") belongs to the one before."""
+    sentences: list[str] = []
+    for part in TEXT_SENTENCE.split(description or ""):
+        if not part.strip():
+            continue  # the gap between a full stop and a line break isn't a sentence
+        if sentences and part.strip().lower().startswith("stacks up to"):
+            sentences[-1] += ". " + part
+        else:
+            sentences.append(part)
+    about_damage = [s for s in sentences if STACK_CAP.search(s) and DAMAGE_WORD.search(s)]
+    found = [cap for sentence in about_damage for cap in STACK_CAP.findall(sentence)]
+    return int(found[0]) / 100 if len(found) == 1 else None
+
+
+def text_settings(effect: dict[str, Any], skill: dict[str, Any]) -> dict[str, Any]:
+    """What a passive effect needs from its skill's text: a damage change's stacking cap (stack_cap) and the hit type an
+    ExcludeHitType takes away (NO_CRIT_TEXT)."""
+    settings: dict[str, Any] = {}
+    description = skill.get("description") or ""
+    if effect.get("kind") in DAMAGE_CHANGE_KINDS and COUNT_MARK.search(effect.get("multiplier") or ""):
+        cap = stack_cap(description)
+        if cap is not None:
+            settings["stack_cap"] = cap
+        elif STACK_CAP.search(description):
+            settings["stack_cap_unclear"] = True  # the text caps something, but not clearly this change: reported
+    if effect.get("kind") == "ExcludeHitType" and excludes_crits_only(skill):
+        settings["excluded_hit"] = rules.CRITICAL
+    if effect.get("kind") == "SetSpecificHeroCounter":
+        settings["skill_counters"] = skill_counters(skill.get("effects") or [])
+    return settings
+
+
+def per_hit_destroys(skill: "Skill", damage_effect: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """A skill's own DestroyStats effects tied to one of its hit effects after damage is dealt (`damage_effect`, or any
+    of them when None): the game runs those after each hit, before the skill's next hit."""
+    damage_ids = {e.get("id") for e in skill.effects if e.get("kind") == "Damage" and e.get("id") is not None}
+    if damage_effect is not None:
+        damage_ids &= {damage_effect.get("id")}
+    found = []
+    for effect in skill.effects:
+        relation = effect.get("relation") or {}
+        if (effect.get("kind") == "DestroyStats" and not effect.get("passive") and relation.get("effect_id") in damage_ids
+                and "AfterDamageDealt" in (relation.get("phases") or [])):
+            found.append(effect)
+    return found
+
+
+def skill_counters(effects: list[dict[str, Any]]) -> list[str]:
+    """The counters a skill's formulas and conditions name (TargetCounterWithId(Skill105204Turns_Counter)): what a
+    reset of that skill to a bare 0, which names none, can mean."""
+    names: set[str] = set()
+    for effect in effects:
+        for text in (effect.get("multiplier"), effect.get("condition")):
+            names.update(COUNTER_NAME.findall(text or ""))
+    return sorted(names)
+
+
+def excludes_crits_only(skill: dict[str, Any]) -> bool:
+    """Whether a skill's one ExcludeHitType takes away critical hits. The effect data doesn't say which hit type, so the
+    text must name critical hits (NO_CRIT_TEXT) and no other hit type, and the skill must have only one such effect:
+    Demon Slayer's two (no crits on it, no weak hits of its own) can't be told apart and are reported instead."""
+    description = skill.get("description") or ""
+    count = sum(1 for e in skill.get("effects") or [] if e.get("kind") == "ExcludeHitType")
+    return count == 1 and bool(NO_CRIT_TEXT.search(description)) and not OTHER_HIT_TEXT.search(description)
+
+
 def asks_if_ally(condition: str | None) -> bool:
     """Whether a condition asks that a hit's target is the owner's ally (BYSTANDER_MARK)."""
     return bool(BYSTANDER_MARK.search(condition or ""))
+
+
+def aimed_at_hit_target(passive: dict[str, Any]) -> bool:
+    """A damage change aimed at the hit's target (RelationTarget) and tied to no one effect of its own skill: it speaks
+    of whoever is hit, so a teammate's copy counts for a hit on its owner's ally. For My Sins (-1% per turn, condition
+    !relationProducerIsAlly only) cut every champion's damage taken in two recorded Clan Boss fights, not only its
+    owner's."""
+    return passive.get("target") == "RelationTarget" and (passive.get("relation") or {}).get("effect_id") is None
 
 
 # Skills whose text says only one copy on a team works ("If there are multiple Champions on the team with this skill,
@@ -245,6 +348,10 @@ class Fighter:
     # A boss to skill conditions (targetIsBoss) that still loses HP and dies: a Hydra head. is_boss is the Clan Boss
     # and Chimera kind, whose HP never runs out. Stats that add damage to bosses are not simulated yet.
     counts_as_boss: bool = False
+    # SetSpecificHeroCounter counters on this fighter, by name (For My Sins' Skill105204Turns_Counter).
+    counters: dict[str, float] = field(default_factory=dict)
+    # Stat points DestroyStats has taken from this fighter so far, by stat; already off `stats`.
+    destroyed: dict[str, float] = field(default_factory=dict)
 
     @property
     def boss(self) -> bool:
@@ -262,11 +369,16 @@ class Fighter:
         return sum(1 for s in self.statuses if s.buff == buff and not s.special)
 
     def stat(self, key: str) -> float:
+        """The stat now: a percent status takes its share of the stat before any DestroyStats, so the two add (Decrease
+        ATK 25% on a boss already down 25% leaves 50%, not 56%). In a recorded Clan Boss fight the Demon Lord's 23 hits
+        under Decrease ATK 25%, with Back to the Abyss at its 25% cap, fit adding (median 1.03 of the fight's other
+        capped hits) better than multiplying (0.92)."""
         value = self.stats[key]
+        whole = self.stats[key] + self.destroyed.get(key, 0.0)
         for status in self.statuses:
             family = status_family(status.name)
             if family in STAT_STATUSES and STAT_STATUSES[family][0] == key:
-                value += self.stats[key] * status_share(status.name) * STAT_STATUSES[family][1]
+                value += whole * status_share(status.name) * STAT_STATUSES[family][1]
             elif family in POINT_STATUSES and POINT_STATUSES[family][0] == key:
                 value += status_share(status.name) * POINT_STATUSES[family][1]
         return max(value, 0.0)
@@ -303,6 +415,8 @@ class Battle:
         self.pending_deaths: list[tuple[Fighter, Fighter | None]] = []
         self.reflecting = False  # reflected damage is landing: not a hit (does_not_count_as_hit)
         self.effect_uses: dict[tuple[str, Any], int] = {}  # (side, effect id): times it went off this battle
+        # (target, dealer) object ids: hits the target has taken from that dealer (sameRelationProducerDamageCount).
+        self.hits_taken: dict[tuple[int, int], int] = {}
 
     # Passive effect kinds only one kind of encounter acts on (the Hydra's Hunger counters, the Chimera's Trials).
     encounter_kinds: frozenset[str] = frozenset()
@@ -553,8 +667,13 @@ class Battle:
         if kind not in SUPPORTED_KINDS:
             self.sim.miss(actor, f"{context.skill.name}: {kind} effect")
             return
+        if kind == "ExcludeHitType" and not effect.get("excluded_hit"):
+            # Only a passive whose text names the hit type it takes away is read (crit_excluded); an active skill's
+            # (Asgardian Judgment, Cataclysm Smash) isn't simulated.
+            self.sim.miss(actor, f"{context.skill.name}: ExcludeHitType effect")
+            return
         if kind in ("ChangeDamageMultiplier", "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects", "ActionForVisualization",
-                    "ChangeCalculatedDamage"):
+                    "ChangeCalculatedDamage", "ExcludeHitType"):
             return
         targets = self.effect_targets(effect, context, allies, enemies)
         if targets is None:
@@ -594,6 +713,11 @@ class Battle:
                 self.deal_damage(effect, context, target, notes)
         elif kind == "DetonateContinuousDamage":
             self.activate_poisons(effect, context, targets, chance, notes)
+        elif kind == "DestroyStats":
+            if context.passive or effect not in per_hit_destroys(context.skill, None):
+                self.destroy_stats(effect, context, targets, chance, notes)  # per-hit ones already ran in deal_damage
+        elif kind == "SetSpecificHeroCounter":
+            self.set_counter(effect, context, targets)
         elif kind == "PassiveReflectDamage":
             self.reflect(effect, context, targets, chance, allies, enemies, notes)
         elif kind in ("ApplyBuff", "ApplyDebuff"):
@@ -656,6 +780,83 @@ class Battle:
                     target.statuses.remove(status)
                     context.removed += 1
                     self.after_unapplied(effect, status, context, allies, enemies, notes)
+
+    def destroy_stats(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter], chance: float | None,
+                      notes: list[str]) -> None:
+        """DestroyStats: takes stat points off the target for the rest of the battle (Back to the Abyss: 0.05*TRG_B_ATK,
+        5% of the target's base ATK, per hit). The stat is the one the formula's TRG_B_ name reads; the cap comes from
+        the sentence of the skill text that decreases that stat ("stacks up to 25%"), as a share of the base stat. One
+        tied to a hit effect of its own skill (AfterDamageDealt) runs after each hit of it, from deal_damage, so the next
+        hit of the same skill meets the lowered stat (per_hit_destroys). In two recorded Clan Boss fights the Demon
+        Lord's hits shrank by 5% for each Back to the Abyss hit it had taken, to 75% after five, and stayed there.
+        Without a stat or a cap the simulator can read, it is reported instead."""
+        actor, skill = context.actor, context.skill
+        stat = DESTROY_STAT.search(effect.get("multiplier") or "")
+        key = FORMULA_STATS.get(stat.group(1)) if stat else None
+        caps = {word.upper(): int(cap) / 100 for word, cap in DESTROY_TEXT.findall(skill.description or "")}
+        cap = caps.get(stat.group(1)) if stat else None
+        if key is None or key == "health" or cap is None:
+            self.sim.miss(actor, f"{skill.name}: DestroyStats without a stat and cap the simulator can read")
+            return
+        for target in targets:
+            if chance is not None and self.rng.random() >= chance:
+                continue
+            amount = self.value(effect, context, target)
+            if amount is None:
+                return
+            room = max(cap * target.base.get(key, 0.0) - target.destroyed.get(key, 0.0), 0.0)
+            taken = min(max(amount, 0.0), room)
+            target.destroyed[key] = target.destroyed.get(key, 0.0) + taken
+            target.stats[key] -= taken
+            notes.append(f"{target.name} {key} -{round(100 * target.destroyed.get(key, 0.0) / max(target.base.get(key, 1.0), 1.0))}%")
+
+    def set_counter(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter]) -> None:
+        """SetSpecificHeroCounter: sets a named counter on each target to the effect's formula (For My Sins:
+        TargetCounterWithId(Skill105204Turns_Counter)+1 on all allies at every turn's start). The counter's name is
+        only in the formula; a reset to a bare 0 names none, so it clears exactly the counters its skill's formulas and
+        conditions name (skill_counters; For My Sins: its turn and its revive counters), and no other."""
+        text = effect.get("multiplier") or ""
+        named = COUNTER_NAME.search(text)
+        for target in targets:
+            if named is None:
+                names = effect.get("skill_counters")
+                if names is None:
+                    names = skill_counters(context.skill.effects)
+                if text.strip() not in ("0", "0.0") or not names:
+                    self.sim.miss(context.actor, f"{context.skill.name}: SetSpecificHeroCounter {text}")
+                    return
+                for name in names:
+                    target.counters.pop(name, None)
+                continue
+            value = self.value(effect, context, target)
+            if value is not None:
+                target.counters[named.group(1)] = value
+
+    def crit_excluded(self, actor: Fighter, target: Fighter, effect: dict[str, Any]) -> bool:
+        """ExcludeHitType at AfterDamageContextCreated: a living fighter's passive that takes critical hits away
+        (NO_CRIT_TEXT) and whose condition holds for this hit. The condition is read as the game reads it, for every
+        hit in the battle: Evil's Nightmare's `ownerIsRelatedEffectTarget&&...||relationProducerIsBoss||...` holds for
+        any boss hit, on any of its owner's team. In two recorded Clan Boss fights the Demon Lord landed no critical hit
+        on any champion while that champion's team had a living holder (none in 90 hits on a champion it had an affinity
+        advantage on, 30% crit chance), and crit again once the holder was dead."""
+        for owner in self.fighters:
+            if not owner.alive:
+                continue
+            for passive in owner.passives:
+                if passive["kind"] != "ExcludeHitType" or passive.get("excluded_hit") != rules.CRITICAL:
+                    continue
+                if not self.passive_active(owner, passive):
+                    continue
+                resolver = Resolver(self, owner, actor, None, related_effect=effect, related_producer=actor,
+                                    owner_produces=owner is actor, relation_target=target)
+                try:
+                    if formula.run(passive.get("condition") or "1", resolver):
+                        return True
+                except formula.Unsupported as missing:
+                    self.sim.miss(owner, f"passive {passive.get('skill_name')}: uses {missing.name}")
+                except formula.FormulaError:
+                    self.sim.miss(owner, f"passive {passive.get('skill_name')}: formula")
+        return False
 
     def reflect(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter], chance: float | None,
                 allies: list[Fighter], enemies: list[Fighter], notes: list[str]) -> None:
@@ -882,7 +1083,8 @@ class Battle:
             relation, hit = hit_settings(params, actor, target)
             if hit is None:
                 crit_chance = actor.stat("critical_chance") + (params.get("increase_critical_hit_chance") or 0.0)
-                hit = rules.hit_type(relation, crit_chance, self.rng, self.sim.constants)
+                hit = rules.hit_type(relation, crit_chance, self.rng, self.sim.constants,
+                                     can_crit=not self.crit_excluded(actor, target, effect))
             context.last_hit = hit
             if actor.side == "team" and not fixed and not params.get("does_not_count_as_hit"):
                 self.hits[hit] = self.hits.get(hit, 0) + 1
@@ -905,6 +1107,16 @@ class Battle:
             for phase in DAMAGE_PHASES[1:]:
                 amount = self.passive_damage(actor, target, amount, effect, scales_by_hp=scales, kind=effect["kind"], phase=phase)
             dealt = self.receive(target, actor, amount)
+            if not fixed and not params.get("does_not_count_as_hit"):
+                key = (id(target), id(actor))
+                self.hits_taken[key] = self.hits_taken.get(key, 0) + 1
+            if not context.passive:
+                for tied in per_hit_destroys(context.skill, effect):
+                    if not self.condition_holds(tied, context, target):
+                        continue
+                    chance = tied.get("chance")
+                    chance = None if chance is None else min(chance + context.skill.chance_bonus, 1.0)
+                    self.destroy_stats(tied, context, [target], chance, notes)
             if actor.lifesteal and dealt > 0:
                 self.heal(actor, dealt * actor.lifesteal)
             label = context.skill.name if context.passive else ("crit" if hit == rules.CRITICAL else "hits")
@@ -982,7 +1194,10 @@ class Battle:
                        phase: str | None = None, dealer_changes: bool = True, detonated: bool = False) -> float:
         """Passive damage changes (DAMAGE_CHANGE_KINDS): the dealer's on damage it deals (conditions that name
         isOwnerProduceRelatedEffect), then the target's on damage it takes (the rest), then those of the target's
-        teammates whose condition asks whether the target is their ally (BYSTANDER_MARK: Stoneguard's 15% for allies).
+        teammates whose condition asks whether the target is their ally (BYSTANDER_MARK: Stoneguard's 15% for allies)
+        or that are aimed at the hit's target (aimed_at_hit_target: For My Sins). A change is the dealer's when its
+        condition asks isOwnerProduceRelatedEffect itself (OUTGOING_MARK), not its negation. A change that grows with a
+        count stops at its skill text's "stacks up to N%" (stack_cap).
         A passive whose relation lists effect kinds changes only those: a hit is Damage, Poison ContinuousDamage, HP
         Burn AoEContinuousDamage. `phase` runs only the changes of that phase (DAMAGE_PHASES) on the hit's value at that
         point; without it every change runs in one pass, for damage over time, which has nothing between the phases.
@@ -1008,9 +1223,9 @@ class Battle:
                 if kinds and kind not in kinds:
                     continue
                 condition = passive.get("condition") or "1"
-                if ("isOwnerProduceRelatedEffect" in condition) != outgoing:
+                if bool(OUTGOING_MARK.search(condition)) != outgoing:
                     continue
-                if bystander and not asks_if_ally(condition):
+                if bystander and not asks_if_ally(condition) and not aimed_at_hit_target(passive):
                     continue
                 same = (passive["kind"], passive["multiplier"], condition, tuple(sorted(kinds)), damage_phase(passive))
                 if not outgoing and same in taken:
@@ -1018,10 +1233,16 @@ class Battle:
                 resolver = Resolver(self, owner, target if outgoing else actor, None, damage=amount, related_effect=effect,
                                     related_status=related_status, scales_by_hp=scales_by_hp,
                                     related_producer=actor, owner_produces=outgoing, relation_target=target,
-                                    detonated=detonated)
+                                    detonated=detonated, passive=passive)
                 try:
                     if formula.run(condition, resolver):
-                        amount += formula.run(passive["multiplier"], resolver)
+                        change = formula.run(passive["multiplier"], resolver)
+                        cap = passive.get("stack_cap")
+                        if cap is not None and COUNT_MARK.search(passive["multiplier"]):
+                            # A change that grows with a count stops at the text's cap: For My Sins at 15% of the
+                            # base value (two recorded Clan Boss fights fit a 15% cut from the 15th turn on).
+                            change = max(min(change, cap * amount), -cap * amount)
+                        amount += change
                         if not outgoing:
                             taken.add(same)
                 except formula.Unsupported as missing:
@@ -1329,8 +1550,11 @@ class Resolver:
     def __init__(self, battle: Battle, owner: Fighter, target: Fighter | None, context: SkillContext | None,
                  damage: float | None = None, related_effect: dict[str, Any] | None = None, related_status: str | None = None,
                  scales_by_hp: bool = False, related_producer: Fighter | None = None, owner_produces: bool = True,
-                 relation_target: Fighter | None = None, detonated: bool = False):
+                 relation_target: Fighter | None = None, detonated: bool = False,
+                 passive: dict[str, Any] | None = None):
         self.battle = battle
+        # The passive effect whose formula this is, when known (its set's sameSkillCount).
+        self.passive = passive
         # Damage from activated (detonated) statuses: relatedEffectWasDetonated, which the Clan Boss's caps read.
         self.detonated = detonated
         # The target of the hit or effect that set a passive off, when known; else the Resolver's target stands in.
@@ -1363,6 +1587,8 @@ class Resolver:
                 return target.stat(FORMULA_STATS[key]) if key != "HP" else target.max_hp
             if key == "B_HP":
                 return target.base.get("health", target.max_hp)
+            if key.startswith("B_") and key[2:] in FORMULA_STATS:
+                return target.base.get(FORMULA_STATS[key[2:]], 0.0)
             if key == "HP_PERC":
                 return target.hp / target.max_hp  # a share, 0 to 1, as the game data compares it (HP_PERC>0.5)
             if key == "CUR_HP":
@@ -1419,6 +1645,9 @@ class Resolver:
             # Once per skill use; the set clears every turn, and the passives using it fire at most once per turn.
             "canUniqueApplyForSkill": lambda: float(self.unique_key("skill") not in self.battle.unique_applied),
             "heroKilledByProducer": lambda: float(target is not None and not target.alive),
+            "sameRelationProducerDamageCount": lambda: self.hits_from_producer(),
+            "sameSkillCount": lambda: self.same_skill_count(),
+            "relationProducerIsMinion": lambda: self.producer_is_minion(),
         }
         if name in simple:
             return simple[name]()
@@ -1461,6 +1690,28 @@ class Resolver:
                 raise formula.Unsupported(name)
             return float(producer.side == owner.side)
         return None
+
+    def hits_from_producer(self) -> float:
+        """sameRelationProducerDamageCount: the hits the owner took from this hit's dealer before this one (Delay
+        Death: 0.75% less per hit)."""
+        if self.related_producer is None:
+            raise formula.Unsupported("sameRelationProducerDamageCount")
+        return float(self.battle.hits_taken.get((id(self.owner), id(self.related_producer)), 0))
+
+    def same_skill_count(self) -> float:
+        """sameSkillCount: how many times the owner has this set skill, one per complete set (Defiant's 2-piece -15%
+        from AoE: two sets of 2, -30%)."""
+        count = (self.passive or {}).get("same_skill_count")
+        if count is None:
+            raise formula.Unsupported("sameSkillCount")
+        return float(count)
+
+    def producer_is_minion(self) -> float:
+        """relationProducerIsMinion: no champion and no boss is a minion; other enemies aren't told apart."""
+        producer = self.related_producer
+        if producer is None or (producer.side != "team" and not producer.boss):
+            raise formula.Unsupported("relationProducerIsMinion")
+        return 0.0
 
     def dealt(self) -> float:
         """DEALT_DMG: the damage of the hit that set off a hit-phase passive."""
@@ -1509,6 +1760,15 @@ class Resolver:
             return float(sum(max(s.turns, 0) for s in self.owner.statuses if status_family(s.name) in families or s.name in families))
         if name == "ABS":
             return abs(float(args[0]))
+        if name == "TargetCounterWithId":
+            # The counter on the effect's target. In a damage change (a passive's own Resolver) that is the champion hit,
+            # whose counter For My Sins reads; everywhere else it is the Resolver's target, the effect's own target
+            # (Losan's counter is set and checked on the attacker, not on the champion it hit).
+            damage_change = self.passive is not None and self.relation_target is not None
+            holder = self.relation_target if damage_change else self.target
+            if holder is None:
+                raise formula.Unsupported(name)
+            return float(holder.counters.get(str(args[0]), 0.0))
         if name == "EffectUsedByAllyTeamCountWholeBattleWithId":
             return float(self.battle.effect_uses.get((self.owner.side, int(self.argument(args[0]))), 0))
         if name == "EnemyTeamAppliedEffectsTotalCountOfKind":
@@ -1745,7 +2005,8 @@ class Simulator:
                 b["value"] for b in booked_bonuses(skill, skill_id, levels) if b["type"] == "EffectChance")
             for effect in skill.get("effects") or []:
                 if passive_skill or effect.get("passive"):
-                    passives.append({**effect, "skill_name": skill.get("name"), "only_one": only_one, "chance_bonus": bonus})
+                    passives.append({**effect, **text_settings(effect, skill), "skill_name": skill.get("name"),
+                                     "only_one": only_one, "chance_bonus": bonus})
         return passives
 
     def mastery_passives(self, champion: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1754,23 +2015,28 @@ class Simulator:
         for mastery in champion.get("masteries") or []:
             skill = self.knowledge.skills.get(str(mastery))
             for effect in (skill or {}).get("effects") or []:
-                passives.append({**effect, "skill_name": (skill or {}).get("name") or f"Mastery {mastery}", "mastery": str(mastery)})
+                passives.append({**effect, **text_settings(effect, skill or {}),
+                                 "skill_name": (skill or {}).get("name") or f"Mastery {mastery}", "mastery": str(mastery)})
         return passives
 
     def set_passives(self, champion: dict[str, Any]) -> list[dict[str, Any]]:
         """Skills the champion's complete artifact sets grant: a plain set's once its pieces are on, a series set's for the
-        highest piece count reached."""
+        highest piece count reached. A plain set's skill counts once per complete set (sameSkillCount: 4 Defiant
+        pieces are two sets); a series set's once."""
         set_skills = self.knowledge.raw.get("set_skills") or {}
         passives = []
         for item in (champion.get("calculated_stats") or {}).get("sets") or []:
-            granted = [g for g in set_skills.get(item.get("set") or "") or [] if g["pieces"] <= int(item.get("pieces") or 0)]
+            pieces = int(item.get("pieces") or 0)
+            granted = [g for g in set_skills.get(item.get("set") or "") or [] if g["pieces"] <= pieces]
             if not granted or not item.get("active"):
                 continue
             chosen = granted[-1:] if item.get("series") else granted[:1]
             for grant in chosen:
                 skill = self.knowledge.skills.get(str(grant["skill_id"])) or {}
+                count = 1 if item.get("series") else max(pieces // max(int(grant["pieces"]), 1), 1)
                 for effect in skill.get("effects") or []:
-                    passives.append({**effect, "skill_name": f"{item.get('name')} set", "set": item.get("set")})
+                    passives.append({**effect, "skill_name": f"{item.get('name')} set", "set": item.get("set"),
+                                     "same_skill_count": count})
         return passives
 
     def blessing_passives(self, champion: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1787,14 +2053,25 @@ class Simulator:
     def flag_unmodelled(self, fighter: Fighter, champion: dict[str, Any], champion_type: dict[str, Any]) -> None:
         for passive in fighter.passives:
             kind = passive["kind"]
+            if passive.get("stack_cap_unclear"):
+                self.miss(fighter, f"passive {passive.get('skill_name')}: stacking cap (the text's cap isn't clearly this "
+                                   "damage change's; left uncapped)")
             if kind in ("ChangeDamageMultiplier", "ChangeCalculatedDamage", "PassiveBlockDebuff", "PassiveBlockEffect"):
+                continue
+            if kind == "ExcludeHitType" and passive.get("excluded_hit"):
                 continue
             if (passive.get("mastery") or passive.get("blessing")) and kind == "PassiveChangeStats":
                 continue  # their stat bonuses are already in the calculated stats
             phases = set((passive.get("relation") or {}).get("phases") or [])
             if kind in TRIGGERED_KINDS and phases & HANDLED_PHASES:
                 continue
-            why = "no trigger in this knowledge file" if kind in TRIGGERED_KINDS and not phases else kind
+            if kind in TRIGGERED_KINDS and not phases:
+                why = "no trigger in this knowledge file"
+            elif kind in TRIGGERED_KINDS:
+                # A part on a phase the simulator doesn't play (For My Sins' reset between Rounds): only that part.
+                why = f"{kind} on {', '.join(sorted(phases))} (that phase isn't simulated)"
+            else:
+                why = kind
             self.miss(fighter, f"passive {passive.get('skill_name')}: {why}")
         set_skills = self.knowledge.raw.get("set_skills") or {}
         for item in (champion.get("calculated_stats") or {}).get("sets") or []:
@@ -1818,7 +2095,7 @@ class Simulator:
             fighter = Fighter(**{**template.__dict__, "stats": dict(template.stats), "base": dict(template.base),
                                  "cooldowns": {s.label: s.start_cooldown for s in template.skills}, "statuses": [],
                                  "hp": template.stats["health"], "stamina": 0, "turns_taken": 0, "alive": True,
-                                 "damage_dealt": 0.0})
+                                 "damage_dealt": 0.0, "counters": {}, "destroyed": {}})
             fighters.append(fighter)
         return fighters
 
@@ -1952,7 +2229,9 @@ def assumptions(sim: Simulator) -> list[str]:
         "The Demon Lord uses A3, A2, A1 in turn (the order of recorded fights; the game data has no start cooldowns) "
         "and picks targets with the Clever brain (damage as a share of HP, affinity, kills, debuffs); the fight ends after its "
         f"{DEFAULT_BOSS_TURN_LIMIT}th turn or when the team is dead. Assumed until checked against logged fights.",
-        "Stat buffs and debuffs change the stat by their share of the champion's battle stat (measured for SPD).",
+        "Stat buffs and debuffs change the stat by their share of the champion's battle stat (measured for SPD). A stat "
+        "decrease that lasts the battle (DestroyStats, Back to the Abyss) adds to them rather than shrinking their share: "
+        "assumed, from 23 recorded Demon Lord hits under Decrease ATK that fit adding better (1.03 against 0.92).",
         "Weaken, Strengthen, and other damage-multiplying statuses use each status's own formula from the game and "
         "multiply the hit's base value (game code). Freeze, Invisible against AoE, Stone Skin, and Petrification reduce "
         "damage as the game's DamageReductionByStatusEffects does.",
@@ -1969,7 +2248,11 @@ def assumptions(sim: Simulator) -> list[str]:
         "the same way when the knowledge file has them, and so do blessing skills (the skill for the highest awakening "
         "grade reached; assumed).",
         "A hit also sets off the passives of the target's teammates whose condition asks whether the target is their "
-        "ally (Stoneguard's 15% less damage and its reflect); other passives of a bystander don't react to it.",
+        "ally (Stoneguard's 15% less damage and its reflect), and its teammates' damage changes aimed at whoever is hit "
+        "(For My Sins); other passives of a bystander don't react to it.",
+        "Some limits are only in the skill text and are read from it: a stacking cap (\"stacks up to 15%\") on a damage "
+        "change that grows with a count, the cap and stat of a stat decrease (Back to the Abyss: ATK, 25%), and a "
+        "passive that keeps enemies from landing critical hits (Evil's Nightmare).",
         "Reflected damage (PassiveReflectDamage) is fixed, not a hit, and credited to its owner; the Clan Boss's caps "
         "still apply. A reflect onto all enemies reaches only those under an HP Burn its owner placed: Stoneguard's "
         "text says so and a recorded fight showed reflects only while the Geomancer's Burn was on the boss; the effect "

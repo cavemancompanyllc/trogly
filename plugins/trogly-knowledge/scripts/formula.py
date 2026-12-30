@@ -117,12 +117,32 @@ def evaluate(node: Node, resolver: Resolver) -> float:
         return evaluate(args[0], resolver)
     if op == "not":
         return 0.0 if evaluate(args[0], resolver) else 1.0
-    if op == "&&":
-        return 1.0 if evaluate(args[0], resolver) and evaluate(args[1], resolver) else 0.0
-    if op == "||":
-        return 1.0 if evaluate(args[0], resolver) or evaluate(args[1], resolver) else 0.0
+    if op in ("&&", "||"):
+        return _logic(op, args, resolver)
     left, right = evaluate(args[0], resolver), evaluate(args[1], resolver)
     return OPERATORS[op](left, right)
+
+
+def _logic(op: str, args: tuple[Any, ...], resolver: Resolver) -> float:
+    """`&&` and `||`, read left to right and stopping as soon as the answer is known. A side that names something the
+    battle doesn't model only matters when the answer depends on it: `unknown || 1` is 1 and `unknown && 0` is 0,
+    anything else raises its Unsupported. Evil's Nightmare reads `...&&relationProducerRaceId==Corrupted_Race||
+    relationProducerIsBoss||...`: for a boss's hit the race never matters."""
+    deciding = 1.0 if op == "||" else 0.0
+    try:
+        left = evaluate(args[0], resolver)
+    except Unsupported as unknown:
+        try:
+            right = evaluate(args[1], resolver)
+        except Unsupported as other:
+            # Neither side can be read: both names are reported.
+            raise Unsupported(f"{unknown.name}, {other.name}") from other
+        if bool(right) == bool(deciding):
+            return deciding
+        raise
+    if bool(left) == bool(deciding):
+        return deciding
+    return 1.0 if evaluate(args[1], resolver) else 0.0
 
 
 OPERATORS: dict[str, Callable[[float, float], float]] = {
