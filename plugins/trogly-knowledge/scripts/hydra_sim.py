@@ -422,10 +422,10 @@ class HydraBattle(Battle):
         return self.rng.choice(others)
 
     def receive_fixed(self, target: Fighter, producer: Fighter | None, amount: float, related_status: str,
-                      scales_by_hp: bool) -> float:
+                      scales_by_hp: bool, detonated: bool = False) -> float:
         self.over_time = True
         try:
-            return super().receive_fixed(target, producer, amount, related_status, scales_by_hp)
+            return super().receive_fixed(target, producer, amount, related_status, scales_by_hp, detonated)
         finally:
             self.over_time = False
 

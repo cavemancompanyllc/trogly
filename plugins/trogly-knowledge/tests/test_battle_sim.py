@@ -1172,3 +1172,257 @@ def test_target_hp_perc_is_a_share_of_the_targets_max_hp(knowledge, monkeypatch)
         tank.hp = tank.max_hp * share
         battle.apply_effect(mend, context, [guardian, tank], [fighters["Demon Lord"]], [])
         assert tank.hp - tank.max_hp * share == pytest.approx(healed)
+
+
+# Poison activation and Poison Sensitivity
+
+# The game's UNM Clan Boss cap on 5% Poison: 50,000 a tick, or 50,000 per turn left on every 5% Poison when activated.
+DETONATION_CAP = ("-(DMG_MUL-(!relatedEffectWasDetonated*50000+relatedEffectWasDetonated*"
+                  "(TotalTurnLeftForEffectOfKindOnOwner(ContinuousDamage025p)*25000+"
+                  "TotalTurnLeftForEffectOfKindOnOwner(ContinuousDamage5p)*50000)))")
+SENSITIVITY_TYPES = {"IncreasePoisoning25": {"id": 500, "effect": {
+    "kind": "IncreasePoisoning", "multiplier": "CALCULATED_DMG*0.25", "condition": "ownerIsRelatedEffectTarget",
+    "relation": {"kinds": ["ContinuousDamage"], "phases": ["BeforeDamageDealt"]}}}}
+ACTIVATE_TEXT = ("Attacks all enemies. Instantly activates all [Poison] debuffs on enemies under 4 or more debuffs.")
+
+
+def poison_battle(knowledge):
+    knowledge.raw["skills"]["905"]["effects"][0].update(
+        multiplier=DETONATION_CAP,
+        condition="relatedStatusEffectTypeId==ContinuousDamage5p&&DMG_MUL>=0")
+    knowledge.raw["status_effects"] = SENSITIVITY_TYPES
+    sim = battle_sim.Simulator(knowledge, STATE)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    hero, medic, boss = sim.fresh_copy(sim.team_fighters([{"champion": "Poisoner"}, {"champion": "Medic"}])
+                                       + [sim.boss_fighter(stage, None)])
+    return battle_sim.Battle(sim, [hero, medic, boss], 1, record=False), hero, medic, boss
+
+
+def activate(battle, actor, boss, text=ACTIVATE_TEXT, chance=None):
+    detonate = effect("DetonateContinuousDamage", "AllEnemies", chance=chance)
+    skill = battle_sim.Skill("A2", "Design", 102702, 3, 0, "AliveEnemies", [detonate], description=text)
+    notes = []
+    battle.apply_effect(detonate, battle_sim.SkillContext(actor, skill, boss), [actor], [boss], notes)
+    return notes
+
+
+def test_poison_sensitivity_adds_its_share_of_the_capped_tick(knowledge):
+    battle, hero, _, boss = poison_battle(knowledge)
+    assert battle.receive_fixed(boss, hero, boss.max_hp * 0.05, "ContinuousDamage5p", False) == pytest.approx(50000)
+    boss.statuses.append(battle_sim.Status("IncreasePoisoning25", 2, hero, False))
+    assert battle.receive_fixed(boss, hero, boss.max_hp * 0.05, "ContinuousDamage5p", False) == pytest.approx(62500)
+    # Only damage of the kinds its relation names: an HP Burn tick isn't Poison.
+    assert battle.sensitivity(boss, hero, 75000, "AoEContinuousDamage", "Burn") == 0
+
+
+def test_activation_deals_every_tick_left_capped_as_one_and_removes_the_poisons(knowledge):
+    battle, hero, medic, boss = poison_battle(knowledge)
+    boss.statuses += [battle_sim.Status("ContinuousDamage5p", 1, medic, False),
+                      battle_sim.Status("ContinuousDamage5p", 2, hero, False),
+                      battle_sim.Status("IncreasePoisoning25", 2, hero, False),
+                      battle_sim.Status("Burn", 2, medic, False)]
+    notes = activate(battle, hero, boss)
+    # Three ticks left (1 + 2) at the 50,000 cap each, plus Poison Sensitivity: one line, as recorded fights show.
+    assert notes == ["poison activation 187500"]
+    assert medic.damage_dealt == pytest.approx(187500) and hero.damage_dealt == 0  # the oldest Poison's placer
+    assert [s.name for s in boss.statuses] == ["IncreasePoisoning25", "Burn"]  # HP Burn isn't activated
+
+
+def test_activation_waits_for_the_debuff_count_its_text_names(knowledge):
+    battle, hero, _, boss = poison_battle(knowledge)
+    boss.statuses += [battle_sim.Status("ContinuousDamage5p", 2, hero, False) for _ in range(3)]
+    assert activate(battle, hero, boss) == []
+    assert hero.damage_dealt == 0 and len(boss.statuses) == 3
+    boss.statuses.append(battle_sim.Status("DecreaseDefence60", 2, hero, False))
+    assert activate(battle, hero, boss) == ["poison activation 300000"]  # 6 ticks left, no sensitivity
+    # A skill without the gate activates whatever the count.
+    boss.statuses = [battle_sim.Status("ContinuousDamage5p", 1, hero, False)]
+    assert activate(battle, hero, boss, text="Instantly activates all [Poison] debuffs on all enemies.") == [
+        "poison activation 50000"]
+
+
+def test_an_activation_of_hp_burn_is_reported_not_simulated(knowledge):
+    battle, hero, medic, boss = poison_battle(knowledge)
+    boss.statuses += [battle_sim.Status("ContinuousDamage5p", 2, hero, False), battle_sim.Status("Burn", 2, medic, False)]
+    assert activate(battle, hero, boss, text="If a target is already under a [HP Burn] debuff, instantly detonates "
+                                             "all stacks of any [HP Burn] debuff on that target.") == []
+    assert hero.damage_dealt == 0 and len(boss.statuses) == 2
+    assert any("DetonateContinuousDamage" in item for item in battle.sim.missing[hero.name])
+
+
+def test_stone_skin_conditions_read_the_targets_stone_skin(knowledge):
+    battle, hero, _, boss = poison_battle(knowledge)
+    resolver = battle_sim.Resolver(battle, hero, boss, None)
+    assert resolver.call("TargetHasEffectOfKind", ["StoneSkin_KindId"]) == 0.0
+    boss.statuses.append(battle_sim.Status("SimpleStoneSkin", 2, boss, True))
+    assert resolver.call("TargetHasEffectOfKind", ["StoneSkin_KindId"]) == 1.0
+
+
+def test_without_a_cap_activation_deals_each_poisons_remaining_ticks(knowledge):
+    battle, hero, medic, _ = poison_battle(knowledge)
+    medic.statuses += [battle_sim.Status("ContinuousDamage5p", 2, hero, False),
+                       battle_sim.Status("ContinuousDamage025p", 3, hero, False)]
+    # No caps on a champion: 2 ticks of 5% and 3 of 2.5% of its max HP.
+    assert activate(battle, hero, medic, text="Instantly activates all [Poison] debuffs on all enemies.") == [
+        f"poison activation {round(medic.max_hp * (2 * 0.05 + 3 * 0.025))}"]
+    assert medic.hp == pytest.approx(medic.max_hp * (1 - 0.175)) and not medic.statuses
+
+
+def test_poisons_on_a_dead_target_are_not_activated(knowledge):
+    battle, hero, medic, _ = poison_battle(knowledge)
+    medic.statuses.append(battle_sim.Status("ContinuousDamage5p", 2, hero, False))
+    medic.alive = False
+    # Rot Away: its hit can kill the target before the activation on that same target ("Target" isn't filtered).
+    rot = effect("DetonateContinuousDamage", "Target")
+    skill = battle_sim.Skill("A3", "Rot Away", 18103, 3, 0, "AliveEnemies", [rot],
+                             description="Attacks 1 enemy. Instantly activates all [Poison] debuffs on the target.")
+    notes = []
+    battle.apply_effect(rot, battle_sim.SkillContext(hero, skill, medic), [hero], [medic], notes)
+    assert notes == [] and [s.name for s in medic.statuses] == ["ContinuousDamage5p"] and hero.damage_dealt == 0
+
+
+def test_an_activation_chance_is_rolled_per_target(knowledge, monkeypatch):
+    battle, hero, medic, boss = poison_battle(knowledge)
+    text = "Instantly activates all [Poison] debuffs on all enemies."
+    boss.statuses.append(battle_sim.Status("ContinuousDamage5p", 1, hero, False))
+    monkeypatch.setattr(battle.rng, "random", lambda: 0.5)
+    assert activate(battle, hero, boss, text=text, chance=0.4) == []
+    assert boss.has("ContinuousDamage5p")
+    assert activate(battle, hero, boss, text=text, chance=0.6) == ["poison activation 50000"]
+
+
+def test_effects_tied_to_an_activation_reach_the_targets_it_reached(knowledge):
+    # Deadly Catalyst: Block Revive on each enemy its Poison activation killed (relationTargetIsDead).
+    battle, hero, medic, boss = poison_battle(knowledge)
+    tank = battle_sim.Simulator(knowledge, STATE).team_fighters([{"champion": "Tank"}])[0]
+    tank.hp = tank.max_hp
+    medic.hp = 1000
+    for victim in (medic, tank):
+        victim.statuses.append(battle_sim.Status("ContinuousDamage5p", 2, hero, False))
+    detonate = {**effect("DetonateContinuousDamage", "AllEnemies"), "id": 348043}
+    seal = {**effect("ApplyDebuff", "RelationTarget", statuses=[("BlockRevive", -1)], condition="relationTargetIsDead"),
+            "id": 348044, "relation": {"effect_id": 348043, "kinds": [], "phases": ["AfterEffectProcessedOnTarget"]}}
+    skill = battle_sim.Skill("A3", "Catalyst", 348040, 4, 0, "AliveEnemies", [detonate, seal],
+                             description="Attacks all enemies. Instantly activates all [Poison] debuffs on all enemies.")
+    context = battle_sim.SkillContext(hero, skill, tank)  # the skill's chosen target survives
+    for each in (detonate, seal):
+        battle.apply_effect(each, context, [hero], [medic, tank], [])
+    assert not medic.alive and medic.has("BlockRevive")
+    assert tank.alive and not tank.has("BlockRevive")
+
+
+# Poison placement
+
+
+def test_a_debuff_effects_count_places_that_many_each_rolled_on_its_own(knowledge, monkeypatch):
+    battle, hero, medic, _ = poison_battle(knowledge)
+    stab = effect("ApplyDebuff", "Target", statuses=[("ContinuousDamage5p", 2)], chance=0.5, count=3)
+    rolls = iter([0.1, 0.9, 0.2])
+    monkeypatch.setattr(battle.rng, "random", lambda: next(rolls))
+    battle.apply_effect(stab, battle_sim.SkillContext(hero, hero.skills[0], medic), [hero], [medic], [])
+    assert [s.name for s in medic.statuses] == ["ContinuousDamage5p", "ContinuousDamage5p"]  # the second roll failed
+
+
+@pytest.mark.parametrize("level, lands", [(3, True), (1, False)])
+def test_a_passive_keeps_its_booked_effect_chance(knowledge, monkeypatch, level, lands):
+    knowledge.raw["skills"]["32"] = skill("Caustic [P]", targets=None, bonuses=[("EffectChance", 0.1), ("EffectChance", 0.15)],
+                                          effects=[{**effect("ApplyDebuff", "RelationProducer", statuses=[("ContinuousDamage5p", 2)],
+                                                             chance=0.25, condition="ownerIsRelatedEffectTarget"),
+                                                    "passive": True, "relation": {"effect_id": None, "kinds": ["Damage"],
+                                                                                  "phases": ["AfterDamageDealt"]}}])
+    knowledge.raw["champion_types"][2]["skill_ids"].append(32)
+    state = json.loads(json.dumps(STATE))
+    state["champions"][2]["skill_levels"] = {"31": 1, "32": level}
+    sim = battle_sim.Simulator(knowledge, state)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    tank, boss = sim.fresh_copy(sim.team_fighters([{"champion": "Tank"}]) + [sim.boss_fighter(stage, None)])
+    battle = battle_sim.Battle(sim, [tank, boss], 1, record=False)
+    monkeypatch.setattr(battle.rng, "random", lambda: 0.4)  # above the 25% base chance, below 25% + 10% + 15%
+    monkeypatch.setattr(rules, "is_resisted", lambda *_: False)
+    battle.fire(tank, battle_sim.HIT_PHASES, [], kinds={"Damage"}, other=boss, as_target=True, relation_target=tank)
+    assert boss.has("ContinuousDamage5p") == lands
+
+
+STACKING_TYPES = {**SENSITIVITY_TYPES,
+                  "TimeBomb": {"id": 330, "effect": {"kind": "TimeBomb", "stack_count": 10}},
+                  "ContinuousHeal15p": {"id": 30, "effect": {"kind": "ContinuousHeal", "stack_count": 10}},
+                  "DecreaseDefence60": {"id": 151, "effect": {"kind": "StatusReduceDefence", "stack_count": 1}}}
+
+
+def place(battle, actor, target, made, rolls=None, monkeypatch=None, enemies=None):
+    if rolls is not None:
+        rolls = iter(rolls)
+        monkeypatch.setattr(battle.rng, "random", lambda: next(rolls))
+    battle.apply_effect(made, battle_sim.SkillContext(actor, actor.skills[0], target), [actor], enemies or [target], [])
+
+
+def test_a_count_on_random_enemies_picks_that_many_different_ones_once_each(knowledge):
+    battle, hero, medic, boss = poison_battle(knowledge)
+    tank = battle_sim.Simulator(knowledge, STATE).team_fighters([{"champion": "Tank"}])[0]
+    spread = effect("ApplyDebuff", "RandomEnemy", statuses=[("ContinuousDamage5p", 2)], count=2)
+    place(battle, hero, medic, spread, enemies=[medic, tank, boss])
+    counts = sorted(sum(s.name == "ContinuousDamage5p" for s in f.statuses) for f in (medic, tank, boss))
+    assert counts == [0, 1, 1]  # two different enemies, one Poison each, never two on one
+
+
+def test_a_count_stacks_only_statuses_the_game_keeps_apart(knowledge, monkeypatch):
+    knowledge.raw["status_effects"] = STACKING_TYPES
+    battle, hero, medic, _ = poison_battle(knowledge)
+    battle.sim.status_types = STACKING_TYPES
+    bombs = effect("ApplyDebuff", "Target", statuses=[("TimeBomb", 2)], count=2)
+    place(battle, hero, medic, bombs)
+    assert [s.name for s in medic.statuses] == ["TimeBomb", "TimeBomb"]  # Bomb stack_count 10: two Bombs
+    medic.statuses = []
+    # Decrease DEF merges into one: a single 50% roll, not one per count (the second roll would have landed).
+    weaken = effect("ApplyDebuff", "Target", statuses=[("DecreaseDefence60", 2)], chance=0.5, count=2)
+    place(battle, hero, medic, weaken, rolls=[0.9, 0.1], monkeypatch=monkeypatch)
+    assert medic.statuses == []
+
+
+def test_a_buff_effects_count_stacks_only_continuous_heal(knowledge):
+    knowledge.raw["status_effects"] = STACKING_TYPES
+    battle, hero, medic, _ = poison_battle(knowledge)
+    battle.sim.status_types = {**STACKING_TYPES, "IncreaseAttack25": {"id": 120, "effect": {"kind": "x", "stack_count": 1}}}
+    place(battle, hero, medic, effect("ApplyBuff", "Target", statuses=[("ContinuousHeal15p", 2)], count=2))
+    assert [s.name for s in medic.statuses] == ["ContinuousHeal15p", "ContinuousHeal15p"]  # Clan Mentor: 2 heals
+    medic.statuses = []
+    place(battle, hero, medic, effect("ApplyBuff", "Target", statuses=[("IncreaseAttack25", 2)], count=2))
+    assert [s.name for s in medic.statuses] == ["IncreaseAttack25"]
+
+
+def test_a_passive_set_off_by_a_reflect_keeps_its_booked_effect_chance(knowledge, monkeypatch):
+    reflect = passive("PassiveReflectDamage", "AllEnemies", "DMG_MUL/0.7*0.3", OWNER_HIT, damage_params=REFLECT_PARAMS,
+                      effect_no=94)
+    follow = passive("ApplyDebuff", "RelationTarget", kinds=(), effect_id=94, chance=0.25,
+                     statuses=[("ContinuousDamage5p", 2)], effect_no=97)
+    _, battle, fighters = guarded_battle(knowledge, monkeypatch, guard=[reflect, follow])
+    guardian, boss = fighters["Guardian"], fighters["Demon Lord"]
+    for each in guardian.passives:
+        each["chance_bonus"] = 0.25  # booked, as passives_for gives it
+    boss.statuses.append(battle_sim.Status("Burn", 2, guardian, False))
+    battle.rng.random = lambda: 0.4  # above the 25% base chance, below 25% + 25%
+    boss_hits(battle, fighters, "Guardian")
+    assert boss.has("ContinuousDamage5p")
+
+
+def test_a_count_on_random_allies_picks_that_many_different_ones(knowledge):
+    knowledge.raw["status_effects"] = STACKING_TYPES
+    battle, hero, medic, _ = poison_battle(knowledge)
+    battle.sim.status_types = STACKING_TYPES
+    tank = battle_sim.Simulator(knowledge, STATE).team_fighters([{"champion": "Tank"}])[0]
+    # Two random allies get one heal over time each, even though Continuous Heal stacks apart on one target.
+    mend = effect("ApplyBuff", "RandomAlly", statuses=[("ContinuousHeal15p", 2)], count=2)
+    battle.apply_effect(mend, battle_sim.SkillContext(hero, hero.skills[0], hero), [hero, medic, tank], [], [])
+    counts = sorted(sum(s.name == "ContinuousHeal15p" for s in f.statuses) for f in (hero, medic, tank))
+    assert counts == [0, 1, 1]
+
+
+def test_a_damage_count_on_a_random_enemy_hits_one_target_that_many_times(knowledge, monkeypatch):
+    battle, hero, medic, _ = poison_battle(knowledge)
+    tank = battle_sim.Simulator(knowledge, STATE).team_fighters([{"champion": "Tank"}])[0]
+    tank.hp = tank.max_hp
+    hits = []
+    monkeypatch.setattr(battle, "receive", lambda target, dealer, amount: hits.append(target.name) or 0.0)
+    battle.apply_effect(effect("Damage", "RandomEnemy", "1*ATK", count=2),
+                        battle_sim.SkillContext(hero, hero.skills[0], medic), [hero], [medic, tank], [])
+    assert len(hits) == 2 and len(set(hits)) == 1

@@ -70,7 +70,7 @@ KIND_GROUPS = {
     "ContinuousDamage5p": ("ContinuousDamage5p",), "ContinuousDamage025p": ("ContinuousDamage025p",),
     "HungerCounter_KindId": ("HungerCounter",), "Devoured_KindId": ("Devoured",), "Digestion_KindId": ("Digestion",),
     "LifeDrainOnDamage_KindId": ("LifeDrainOnDamage",), "StatusIncreaseSpeed_KindId": ("IncreaseSpeed",),
-    "BlockDebuff_KindId": ("BlockDebuff",),
+    "BlockDebuff_KindId": ("BlockDebuff",), "StoneSkin_KindId": ("SimpleStoneSkin", "ReflectiveStoneSkin"),
     # The statuses whose own effect is a StatusChangeDamageMultiplier (Wrath's Vengeance is BloodRage).
     "StatusChangeDamageMultiplier_KindId": ("BloodRage", "MinotaurIncreaseDamage"),
 }
@@ -97,7 +97,7 @@ IMMUNITY_WORDS = {
 SUPPORTED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "Heal", "Revive", "IncreaseStamina", "ReduceStamina", "ExtraTurn",
                    "RemoveDebuff", "RemoveBuff", "ReduceCooldown", "IncreaseCooldown", "ChangeDamageMultiplier",
                    "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects", "ActionForVisualization",
-                   "ChangeCalculatedDamage", "PassiveReflectDamage"}
+                   "ChangeCalculatedDamage", "PassiveReflectDamage", "DetonateContinuousDamage"}
 # Passive effects that do something when set off (the rest change damage or block effects, handled where those happen).
 TRIGGERED_KINDS = SUPPORTED_KINDS - {"ChangeDamageMultiplier", "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects",
                                      "ActionForVisualization", "ChangeCalculatedDamage"}
@@ -134,6 +134,11 @@ ALLY_SKILL_TARGETS = {"AliveAllies", "AllAllies", "AliveAlliesExceptProducer", "
 # A hit on a champion also sets off its teammates' passives, but only those whose condition asks whether the hit's
 # target is their ally (Stoneguard: relationTargetIsAlly&&!ownerIsRelatedEffectTarget); the rest speak of their owner.
 BYSTANDER_MARK = re.compile(r"(?<![!\w])relationTargetIsAlly(?!\w)")  # the name itself, not its negation
+# A gate on Poison activation that only the skill text carries ("Instantly activates all [Poison] debuffs on enemies
+# under 4 or more debuffs"): the effect data has no condition for it.
+ACTIVATION_GATE = re.compile(r"activates all \[Poison\] debuffs on [^.]*?under (\d+) or more debuffs", re.IGNORECASE)
+# The status whose own effect adds to Poison damage its holder takes (Poison Sensitivity: CALCULATED_DMG*0.25).
+POISON_SENSITIVITY_KIND = "IncreasePoisoning"
 
 
 def asks_if_ally(condition: str | None) -> bool:
@@ -498,7 +503,8 @@ class Battle:
                 if key in trigger.fired:
                     continue
                 trigger.fired.add(key)
-            skill = Skill("P", passive.get("skill_name") or "passive", 0, 0, 0, None, [passive])
+            skill = Skill("P", passive.get("skill_name") or "passive", 0, 0, 0, None, [passive],
+                          chance_bonus=passive.get("chance_bonus") or 0.0)
             context = SkillContext(actor=owner, skill=skill, chosen=other, last_hit=hit, passive=True,
                                    owner_produces=not as_target, related_effect=related_effect, dealt=dealt,
                                    relation_target=relation_target, hit_value=hit_value,
@@ -573,12 +579,22 @@ class Battle:
                 self.unique_applied.update((actor.name, effect.get("id"), t.name) for t in targets)
             for target in targets:
                 self.deal_damage(effect, context, target, notes)
+        elif kind == "DetonateContinuousDamage":
+            self.activate_poisons(effect, context, targets, chance, notes)
         elif kind == "PassiveReflectDamage":
             self.reflect(effect, context, targets, chance, allies, enemies, notes)
         elif kind in ("ApplyBuff", "ApplyDebuff"):
+            # A debuff effect's count is how many it places, each rolled on its own ("places three 5% [Poison]
+            # debuffs" is count 3; a recorded fight shows 1, 2 or 3 landing from it), for statuses that stack as
+            # separate instances (stacks_apart). A status that merges into one gets one roll. On random enemies or
+            # allies the count is how many of them (effect_targets). Buffs follow the same rule: only Continuous Heal
+            # stacks apart in the game data (Siren's Kiss places 4).
+            count = max(int(effect.get("count") or 1), 1)
+            separate = effect.get("target") not in ("RandomEnemy", "RandomAlly")
             for target in targets:
                 for status in effect.get("statuses") or []:
-                    self.place_status(status, kind == "ApplyBuff", chance, context, target, notes)
+                    for _ in range(count if separate and self.sim.stacks_apart(status["name"]) else 1):
+                        self.place_status(status, kind == "ApplyBuff", chance, context, target, notes)
         elif kind == "Heal":
             for target in targets:
                 amount = self.value(effect, context, target)
@@ -667,7 +683,8 @@ class Battle:
                 if effect.get("id") is None or relation.get("effect_id") != effect.get("id"):
                     continue
                 follow_context = SkillContext(
-                    actor=actor, skill=Skill("P", follow.get("skill_name") or "passive", 0, 0, 0, None, [follow]),
+                    actor=actor, skill=Skill("P", follow.get("skill_name") or "passive", 0, 0, 0, None, [follow],
+                                             chance_bonus=follow.get("chance_bonus") or 0.0),
                     chosen=target, relation_targets=[target], passive=True, related_effect=effect, dealt=dealt,
                     relation_target=target)
                 self.apply_effect(follow, follow_context, allies, enemies, notes)
@@ -731,12 +748,20 @@ class Battle:
             group = alive_enemies
         elif target == "Target":
             group = [chosen] if chosen else []
+        elif target in ("RelationTarget", "RelationTargetDuplicates") and (effect.get("relation") or {}).get("effect_id") in context.reached:
+            group = list(context.reached[effect["relation"]["effect_id"]])
         elif target in ("RelationTarget", "RelationTargetDuplicates"):
             group = list(context.relation_targets) if context.relation_targets else ([chosen] if chosen else [])
         elif target == "RandomEnemy" and (effect.get("count") or 1) >= EACH_ENEMY_ONCE_COUNT:
             group = self.rng.sample(alive_enemies, len(alive_enemies))
+        elif target == "RandomEnemy" and effect.get("kind") != "Damage" and (effect.get("count") or 1) > 1:
+            # Statuses on N random enemies (Soulsuck Tendrils' Leech on 2, Swift Doom's Hex on 3): N different ones.
+            group = self.rng.sample(alive_enemies, min(int(effect["count"]), len(alive_enemies)))
         elif target == "RandomEnemy":
             group = [self.rng.choice(alive_enemies)] if alive_enemies else []
+        elif target == "RandomAlly" and effect.get("kind") != "Damage" and (effect.get("count") or 1) > 1:
+            # N random allies (Intervene's Ally Protection on 2, Repent's Turn Meter on 3): N different ones.
+            group = self.rng.sample(alive_allies, min(int(effect["count"]), len(alive_allies)))
         elif target == "RandomAlly":
             group = [self.rng.choice(alive_allies)] if alive_allies else []
         elif target == "MostInjuredAlly":
@@ -941,7 +966,7 @@ class Battle:
 
     def passive_damage(self, actor: Fighter, target: Fighter, amount: float, effect: dict[str, Any] | None,
                        scales_by_hp: bool, related_status: str | None = None, kind: str = "Damage",
-                       phase: str | None = None, dealer_changes: bool = True) -> float:
+                       phase: str | None = None, dealer_changes: bool = True, detonated: bool = False) -> float:
         """Passive damage changes (DAMAGE_CHANGE_KINDS): the dealer's on damage it deals (conditions that name
         isOwnerProduceRelatedEffect), then the target's on damage it takes (the rest), then those of the target's
         teammates whose condition asks whether the target is their ally (BYSTANDER_MARK: Stoneguard's 15% for allies).
@@ -979,7 +1004,8 @@ class Battle:
                     continue
                 resolver = Resolver(self, owner, target if outgoing else actor, None, damage=amount, related_effect=effect,
                                     related_status=related_status, scales_by_hp=scales_by_hp,
-                                    related_producer=actor, owner_produces=outgoing, relation_target=target)
+                                    related_producer=actor, owner_produces=outgoing, relation_target=target,
+                                    detonated=detonated)
                 try:
                     if formula.run(condition, resolver):
                         amount += formula.run(passive["multiplier"], resolver)
@@ -992,12 +1018,69 @@ class Battle:
         return max(amount, 0.0)
 
     def receive_fixed(self, target: Fighter, producer: Fighter | None, amount: float, related_status: str,
-                      scales_by_hp: bool) -> float:
-        """Damage over time: no DEF, no hit type, no variance; the target's damage caps still apply."""
+                      scales_by_hp: bool, detonated: bool = False) -> float:
+        """Damage over time: no DEF, no hit type, no variance; the target's damage caps still apply. Poison
+        Sensitivity on the target then adds its share of the capped damage (recorded Clan Boss fights: 5% ticks of
+        50,000 became 62,500 under the 25% one). `detonated`: activated statuses (relatedEffectWasDetonated)."""
         kind = "AoEContinuousDamage" if status_family(related_status) == "Burn" else "ContinuousDamage"
         amount = self.passive_damage(producer, target, amount, None, scales_by_hp=scales_by_hp, related_status=related_status,
-                                     kind=kind) if producer is not None else amount
+                                     kind=kind, detonated=detonated) if producer is not None else amount
+        amount += self.sensitivity(target, producer, amount, kind, related_status)
         return self.receive(target, producer, amount)
+
+    def sensitivity(self, target: Fighter, producer: Fighter | None, amount: float, kind: str, related_status: str) -> float:
+        """What statuses on the target whose own effect is POISON_SENSITIVITY_KIND add to damage over time of a kind
+        their relation names: their formula on the damage after the caps (CALCULATED_DMG, phase BeforeDamageDealt)."""
+        added = 0.0
+        for status in target.statuses:
+            own = (self.sim.status_types.get(status.name) or {}).get("effect") or {}
+            if own.get("kind") != POISON_SENSITIVITY_KIND or not own.get("multiplier"):
+                continue
+            kinds = (own.get("relation") or {}).get("kinds") or []
+            if kinds and kind not in kinds:
+                continue
+            resolver = Resolver(self, target, producer, None, damage=amount, related_status=related_status,
+                                related_producer=producer, owner_produces=False, relation_target=target)
+            try:
+                if formula.run(own.get("condition") or "1", resolver):
+                    added += formula.run(own["multiplier"], resolver)
+            except (formula.Unsupported, formula.FormulaError) as error:
+                self.sim.miss(target, f"{status.name}: formula uses {getattr(error, 'name', None) or 'unreadable text'}")
+        return added
+
+    def activate_poisons(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter],
+                         chance: float | None, notes: list[str]) -> None:
+        """DetonateContinuousDamage: every Poison on the target deals all its remaining ticks now and is removed. In
+        recorded Clan Boss fights each activation was one damage line of (turns left summed over the Poisons) x the
+        capped tick, Poison Sensitivity included, credited to the placer of the oldest Poison, and no Poison was left
+        afterwards; HP Burns on the boss stayed. The game's caps read the same sum (TotalTurnLeftForEffectOfKindOnOwner
+        when relatedEffectWasDetonated). A skill whose text names no [Poison] (Forest Fire activates HP Burn) is
+        reported instead. ACTIVATION_GATE: the text's "under N or more debuffs", counted when the effect runs. A
+        chance, when the effect has one, is rolled per target. The targets it reaches are what RelationTarget means to
+        effects tied to it (Deadly Catalyst's Block Revive on those it killed)."""
+        actor, text = context.actor, context.skill.description or ""
+        if "[Poison]" not in text:
+            self.sim.miss(actor, f"{context.skill.name}: DetonateContinuousDamage of statuses other than Poison")
+            return
+        gate = ACTIVATION_GATE.search(text)
+        reached = context.reached.setdefault(effect["id"], []) if effect.get("id") is not None else []
+        for target in targets:
+            poisons = [s for s in target.statuses if s.name in POISON]
+            if not target.alive or not poisons:
+                continue
+            if gate and target.count_of(False) < int(gate.group(1)):
+                continue
+            if chance is not None and self.rng.random() >= chance:
+                continue
+            amount = sum(target.max_hp * POISON[s.name] * max(s.turns, 0) for s in poisons)
+            first = poisons[0]
+            dealt = self.receive_fixed(target, first.producer, amount, related_status=first.name, scales_by_hp=False,
+                                       detonated=True)
+            gone = {id(s) for s in poisons}
+            target.statuses = [s for s in target.statuses if id(s) not in gone]
+            reached.append(target)
+            notes.append(f"poison activation {round(dealt)}")
+            self.settle_deaths()
 
     def receive(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
         if target.has("BlockDamage"):
@@ -1116,8 +1199,8 @@ class Battle:
         value = 0.0
         if name == "Shield":
             value = self.shield_value(context, target)
-        existing = next((s for s in target.statuses if s.name == name and not (name in POISON or name == "Burn")), None)
-        if existing is not None and name not in POISON:
+        existing = next((s for s in target.statuses if s.name == name and not (self.sim.stacks_apart(name) or name == "Burn")), None)
+        if existing is not None:
             existing.turns = max(existing.turns, turns)
             existing.value = max(existing.value, value)
             existing.producer = actor
@@ -1142,6 +1225,12 @@ class Battle:
             return True
         tally.landed += 1
         return False
+
+
+def booked_bonuses(skill: dict[str, Any], skill_id: Any, levels: dict[str, Any]) -> list[dict[str, Any]]:
+    """The level bonuses a champion's books unlock on a skill; with no skill levels known, all of them."""
+    level = int(levels.get(str(skill_id), len(skill.get("level_bonuses") or []) + 1 if not levels else 1))
+    return (skill.get("level_bonuses") or [])[: max(level - 1, 0)]
 
 
 def damage_phase(passive: dict[str, Any]) -> str:
@@ -1213,6 +1302,9 @@ class SkillContext:
     related_effect: dict[str, Any] | None = None
     fired: set[tuple[str, Any]] = field(default_factory=set)  # unique passive effects already set off by this skill
     removed: int = 0  # buffs or debuffs this skill has removed so far (removedEffectsCount)
+    # Targets an effect other than a hit reached, by its effect id: what RelationTarget means to effects tied to it
+    # (Deadly Catalyst's Block Revive follows its Poison activation, not its hit).
+    reached: dict[Any, list[Fighter]] = field(default_factory=dict)
     dealt: float | None = None  # a hit-phase passive: the damage of the hit that set it off (DEALT_DMG)
     relation_target: Fighter | None = None  # a hit-phase passive: the target of the hit that set it off
     hit_value: float | None = None  # a hit-phase passive: that hit's value before DEF and damage-taken changes
@@ -1224,8 +1316,10 @@ class Resolver:
     def __init__(self, battle: Battle, owner: Fighter, target: Fighter | None, context: SkillContext | None,
                  damage: float | None = None, related_effect: dict[str, Any] | None = None, related_status: str | None = None,
                  scales_by_hp: bool = False, related_producer: Fighter | None = None, owner_produces: bool = True,
-                 relation_target: Fighter | None = None):
+                 relation_target: Fighter | None = None, detonated: bool = False):
         self.battle = battle
+        # Damage from activated (detonated) statuses: relatedEffectWasDetonated, which the Clan Boss's caps read.
+        self.detonated = detonated
         # The target of the hit or effect that set a passive off, when known; else the Resolver's target stands in.
         self.relation_target = relation_target
         self.owner = owner
@@ -1278,7 +1372,7 @@ class Resolver:
             "isOwnersTurn": lambda: float(self.battle.turn_owner is None or self.battle.turn_owner is owner),
             "isAllyTurn": lambda: float(self.battle.turn_owner is not None and self.battle.turn_owner is not owner
                                         and self.battle.turn_owner.side == owner.side),
-            "relatedEffectWasDetonated": lambda: 0.0,
+            "relatedEffectWasDetonated": lambda: float(self.detonated),
             "relatedEffectWasRedirected": lambda: 0.0,
             "reletionEffectScalesByTargetHp": lambda: float(self.scales_by_hp),
             "isOwnerProduceRelatedEffect": lambda: float(self.owner_produces),
@@ -1335,7 +1429,8 @@ class Resolver:
                 raise formula.Unsupported(name)
             return float(self.unique_key(self.target.name) not in self.battle.unique_applied)
         target = self.relation_target if self.relation_target is not None else self.target
-        if name in ("relationTargetIsAlly", "relationTargetIsBoss", "REL_TRG_HP", "REL_TRG_CUR_HP", "targetIsDying"):
+        if name in ("relationTargetIsAlly", "relationTargetIsBoss", "REL_TRG_HP", "REL_TRG_CUR_HP", "targetIsDying",
+                    "relationTargetIsDead"):
             if target is None:
                 raise formula.Unsupported(name)
             if name == "relationTargetIsAlly":
@@ -1346,7 +1441,7 @@ class Resolver:
                 return target.max_hp
             if name == "REL_TRG_CUR_HP":
                 return target.hp
-            return float(not target.alive or target.hp <= 0)  # targetIsDying
+            return float(not target.alive or target.hp <= 0)  # targetIsDying, relationTargetIsDead
         if name == "relationProducerIsAlly":
             producer = self.related_producer or (owner if self.owner_produces else None)
             if producer is None:
@@ -1450,6 +1545,14 @@ class Simulator:
         self.fallback_statuses.add(status.name)
         return 1 + sign * status_share(status.name)
 
+    def stacks_apart(self, name: str) -> bool:
+        """Whether copies of a status sit side by side rather than merge into one: its type's stack_count above 1 in
+        the game data (Poison and Bomb 10, HP Burn 1). Without status types, Poison only."""
+        own = (self.status_types.get(name) or {}).get("effect") or {}
+        if own.get("stack_count") is not None:
+            return int(own["stack_count"]) > 1
+        return name in POISON
+
     def miss(self, fighter: Fighter, what: str) -> None:
         self.missing.setdefault(fighter.name, set()).add(what)
 
@@ -1533,7 +1636,8 @@ class Simulator:
             skills = self.skills_for(champion_type, champion.get("skill_levels") or {}, champion["name"])
             fighter = Fighter(champion["name"], "team", slot, champion["type_id"], champion_type.get("affinity"),
                               rarity_number(champion_type.get("rarity")), base, total, skills,
-                              self.passives_for(champion_type) + self.mastery_passives(champion) + self.set_passives(champion)
+                              self.passives_for(champion_type, champion.get("skill_levels") or {})
+                              + self.mastery_passives(champion) + self.set_passives(champion)
                               + self.blessing_passives(champion))
             fighter.priority = self.labels(fighter, entry.get("priority"))
             fighter.never = set(self.labels(fighter, entry.get("never"), add_a1=False))
@@ -1606,8 +1710,7 @@ class Simulator:
             if not skill or not skill.get("name") or is_passive_skill(skill):
                 continue
             index += 1
-            level = int(levels.get(str(skill_id), len(skill.get("level_bonuses") or []) + 1 if not levels else 1))
-            bonuses = (skill.get("level_bonuses") or [])[: max(level - 1, 0)]
+            bonuses = booked_bonuses(skill, skill_id, levels)
             booked = sum(int(round(b["value"])) for b in bonuses if b["type"] == "Cooldown")
             skills.append(Skill(
                 f"A{index}", skill["name"], int(skill_id), max((skill.get("cooldown") or 0) - booked, 0),
@@ -1617,15 +1720,19 @@ class Simulator:
                 description=skill.get("description") or ""))
         return skills
 
-    def passives_for(self, champion_type: dict[str, Any]) -> list[dict[str, Any]]:
+    def passives_for(self, champion_type: dict[str, Any], levels: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """A kit's passive effects. With a champion's skill `levels`, each carries its skill's booked EffectChance
+        (Caustic Blood booked: 25% + 10% + 15%), as an active skill does; without them (bosses) none."""
         passives = []
         for skill_id in champion_type.get("skill_ids") or []:
             skill = self.knowledge.skills.get(str(skill_id)) or {}
             passive_skill = bool(skill) and is_passive_skill(skill)
             only_one = ONLY_ONE_TEXT in (skill.get("description") or "").lower()
+            bonus = 0.0 if levels is None else sum(
+                b["value"] for b in booked_bonuses(skill, skill_id, levels) if b["type"] == "EffectChance")
             for effect in skill.get("effects") or []:
                 if passive_skill or effect.get("passive"):
-                    passives.append({**effect, "skill_name": skill.get("name"), "only_one": only_one})
+                    passives.append({**effect, "skill_name": skill.get("name"), "only_one": only_one, "chance_bonus": bonus})
         return passives
 
     def mastery_passives(self, champion: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1836,6 +1943,10 @@ def assumptions(sim: Simulator) -> list[str]:
         "multiply the hit's base value (game code). Freeze, Invisible against AoE, Stone Skin, and Petrification reduce "
         "damage as the game's DamageReductionByStatusEffects does.",
         "Poison is 5% or 2.5% of max HP and HP Burn 3% at the start of the holder's turn, before the boss's damage caps.",
+        "Activating Poison (DetonateContinuousDamage) deals each Poison's remaining ticks at once, capped as one, and "
+        "removes them, credited to the placer of the oldest Poison (recorded Clan Boss fights). A gate the skill text "
+        "names (Da Vinci's Design: enemies under 4 or more debuffs) is applied from the text; the effect data doesn't "
+        "carry it and no recorded activation had fewer than 4.",
         "Passives, masteries included, fire on the battle phases the game's data gives them (after a hit, after a skill, "
         "at turn start or end, on a death); effects they cause don't set off further passives. Artifact set skills run "
         "the same way when the knowledge file has them, and so do blessing skills (the skill for the highest awakening "

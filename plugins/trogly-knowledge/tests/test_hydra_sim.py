@@ -491,3 +491,24 @@ def test_relation_names_see_a_head_as_a_boss(knowledge):
     assert battle_sim.Resolver(battle, hero, hero, None).value("relationTargetIsBoss") == 0.0
     assert battle_sim.Resolver(battle, hero, hero, None, related_producer=decay).value("relationProducerIsBoss") == 1.0
     assert battle_sim.Resolver(battle, hero, hero, None, related_producer=hero).value("relationProducerIsBoss") == 0.0
+
+
+def test_activated_poison_on_a_head_meets_the_heads_detonation_cap(knowledge):
+    # A head's own cap in the game's form (Titanic Endurance): 1,000 a tick, or 1,000 per turn left when activated.
+    cap = {**effect("ChangeDamageMultiplier", "Owner",
+                    "-(DMG_MUL-(!relatedEffectWasDetonated*1000+relatedEffectWasDetonated*"
+                    "TotalTurnLeftForEffectOfKindOnOwner(ContinuousDamage5p)*1000))",
+                    condition="ownerIsRelatedEffectTarget&&relatedStatusEffectTypeId==ContinuousDamage5p&&DMG_MUL>=1000"),
+           "passive": True, "relation": {"effect_id": None, "kinds": [], "phases": ["BeforeDamageCalculated"]}}
+    knowledge.raw["skills"]["2604"] = skill("Endurance [P]", targets=None, effects=[cap])
+    knowledge.raw["champion_types"][-2]["skill_ids"].append(2604)
+    (hero, decay, torment), battle = heads_and_battle(knowledge)
+    decay.statuses += [battle_sim.Status("ContinuousDamage5p", 2, hero, False),
+                       battle_sim.Status("ContinuousDamage5p", 3, hero, False)]
+    detonate = effect("DetonateContinuousDamage", "AllEnemies")
+    catalyst = battle_sim.Skill("A3", "Catalyst", 1, 0, 0, "AliveEnemies", [detonate],
+                                description="Instantly activates all [Poison] debuffs on all enemies.")
+    notes = []
+    battle.apply_effect(detonate, battle_sim.SkillContext(hero, catalyst, decay), [hero], [decay], notes)
+    assert notes == ["poison activation 5000"]  # 5 turns left x 1,000, not 5 x 5% of 60,000
+    assert decay.hp == pytest.approx(decay.max_hp - 5000) and not decay.has("ContinuousDamage5p")
