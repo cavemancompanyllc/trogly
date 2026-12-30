@@ -56,7 +56,11 @@ def find_stage(location: str, stage: int | None = None, difficulty: str = "", en
     Brutal, or Nightmare where the place has them (most dungeons have one track). With a stage, `encounter` is the
     key to save builds under (trogly-core `loadouts`). enemies: a few enemy names the player sees, to pick between
     places that share a name, such as Doom Tower's rotations; when several still match, the answer lists each one's
-    lineup for that stage."""
+    lineup for that stage. With a stage, `enemy_stats` gives per wave each enemy's HP, ATK, DEF, SPD, RES and ACC at
+    the stage's level with its modifiers, plus the wave's max_RES, min_RES and max_SPD (null when any enemy in the
+    wave has that stat unknown; known_max_RES, known_min_RES, known_max_SPD cover the known ones); `boss_stats` the
+    boss's, with RES_at_least when a flat boss-only RES boost was left out of its stats. A null stat is unknown
+    (never zero), with the reason in `unknown` or `stats_unknown`; read `enemy_stats_note`."""
     return _answer(lambda: Knowledge.load().find_stage(location, stage, difficulty, enemies))
 
 
@@ -70,8 +74,14 @@ def team_candidates(location: str, stage: int, difficulty: str = "", min_stars: 
     masteries by name (capstone = tier 6), blessing (in-game name and skill text when known, else the game code),
     leader skill with works_here for this stage's area,
     and a kit summary: skills with cooldowns, buffs it places on allies, debuffs on enemies, other abilities (heal,
-    revive, cleanse, turn meter, ...), and what its damage scales with. enemies: as for find_stage, to pick Doom
-    Tower's rotation."""
+    revive, cleanse, turn meter, ...), and what its damage scales with. Also the enemy stats of find_stage
+    (enemy_stats, boss_stats), the stage's highest enemy RES and SPD (enemy_max_RES, enemy_max_SPD and which enemies
+    have them; null with enemy_max_RES_note / enemy_max_SPD_note when any enemy's value is unknown, and then
+    enemy_max_RES_known / enemy_max_SPD_known for the other enemies only), and per candidate ACC_minus_enemy_max_RES
+    and resist_chance_vs_enemy_max_RES (the game's resist rule; not a land chance: the skill's own chance and in-fight
+    ACC/RES changes are left out), or, when the stage's highest RES is unknown, the same against the known enemies in
+    fields ending _excluding_unknown_enemies. Candidate stats leave out the account's area bonuses and the leader's
+    aura. enemies: as for find_stage, to pick Doom Tower's rotation."""
     return _answer(lambda: Knowledge.load().team_candidates(location, stage, difficulty, min_stars, limit,
                                                             enemies=enemies))
 

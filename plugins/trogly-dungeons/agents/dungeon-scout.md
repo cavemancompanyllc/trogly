@@ -19,8 +19,14 @@ from the tools. You decide what the fight needs and which champions cover it.
    - the waves and the boss's full kit
    - `affinity_matchup`
    - the stage modifiers (extra stats the stage gives the boss)
+   - `enemy_stats`: per wave, each enemy's HP, ATK, DEF, SPD, RES and ACC with the stage modifiers already in, and
+     the wave's `max_RES`, `min_RES` and `max_SPD`; `boss_stats` for the boss
+   - `enemy_max_RES` and `enemy_max_SPD`: the highest over all waves, with the enemies that have them. They are null
+     when any enemy's value is unknown; `enemy_max_RES_known` and `enemy_max_SPD_known` then cover the other enemies
+     only
    - owned candidates with `hits_on_boss` (or `hits_on_enemies` when the stage has no boss), awakening, stats,
-     masteries, blessing, leader skill, and kit summaries
+     `ACC_minus_enemy_max_RES`, `resist_chance_vs_enemy_max_RES`, masteries, blessing, leader skill, and kit
+     summaries
 2. **Read the boss like a rulebook.** Go through every boss skill and passive and write down, for yourself. On a
    stage with no boss (Doom Tower floors, story waves), read the kit of each distinct enemy with `champion_kit`
    and treat them together as the rulebook:
@@ -51,12 +57,32 @@ from the tools. You decide what the fight needs and which champions cover it.
      `champion_kit` if you need the exact wording, and quote the skill by name.
    - **Coverage:** cover every job before stacking more damage. One champion can fill two jobs.
 5. **Sanity-check the numbers.**
-   - List the team's SPD from fastest to slowest.
-   - Debuffers need high ACC. The stage's boss boosts (for example "boss: RES +270") come on top of the boss's own
-     stats, so say the debuffers' ACC is a concern if it isn't well above that boost.
-   - These are Trogly's calculated stats from the last account read.
+   - List the team's SPD from fastest to slowest, next to `enemy_max_SPD` (and the boss's SPD from `boss_stats`).
+     Say which picks are slower than the fastest enemy.
+   - For each debuffer, quote its ACC, `enemy_max_RES`, `ACC_minus_enemy_max_RES` and
+     `resist_chance_vs_enemy_max_RES` from the tool. Judge ACC by those numbers only; don't work out a land chance
+     yourself. `resist_chance_vs_enemy_max_RES` leaves out the skill's own chance and ACC or RES buffs and debuffs in
+     the fight, so don't call it the land chance. On a boss stage also compare against the boss's RES in `boss_stats`.
+   - When `enemy_max_RES` is null, the stage's highest RES is unknown. Quote `enemy_max_RES_note`. The
+     `..._excluding_unknown_enemies` numbers compare only against `enemy_max_RES_known`, so say they leave out the
+     enemies named in the note. Never call `enemy_max_RES_known` the stage's highest RES. The same goes for
+     `enemy_max_SPD`.
+   - When the boss's RES is null, say the ACC numbers don't cover the boss. Quote the boss-only RES modifier from
+     the boss's `unknown.RES` (or the stage modifiers), and its `RES_at_least` when `boss_stats` gives one, as a
+     lower bound only.
+   - Say when stats are missing: an enemy stat that is null is unknown (read `unknown` or `stats_unknown` for why),
+     `enemy_max_unknown_for` names the enemies left out of the highest RES or SPD, and `enemy_stats_note` says when
+     the stage has no enemy stats at all. Never treat a missing stat as zero or fill it in.
+   - A name in `enemy_max_RES_from` or `enemy_max_SPD_from` marked "slot_bonus estimate" is an estimate. Say so when
+     you quote that number.
+   - Candidate stats are Trogly's calculated stats from the last account read. They leave out the account's area
+     bonuses and the leader's aura, an ACC or SPD aura included, so say the in-fight numbers can differ.
 6. **Answer:**
-   - a table of champion, job, key skill (named), affinity hit, awakening, SPD, and ACC
+   - a table of champion, job, key skill (named), affinity hit, awakening, SPD, and ACC (with
+     `ACC_minus_enemy_max_RES` for debuffers, or the `..._excluding_unknown_enemies` number labelled as leaving out
+     the unknown enemies)
+   - the enemies' highest RES and SPD as the tool gave them, or "unknown" with the tool's reason; the highest known
+     value only with the enemies it leaves out
    - the lead and its aura
    - two or three lines on how to play the fight (what to use first, what to avoid, what to watch)
    - weak spots and unknowns, for example a job nobody covers well or gear that would help

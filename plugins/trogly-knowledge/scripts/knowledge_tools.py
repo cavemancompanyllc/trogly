@@ -16,6 +16,7 @@ from typing import Any
 
 import alliance_rewards as rewards
 import battle_report
+import battle_rules
 import battle_sim
 import chimera_sim
 import hydra_sim
@@ -121,6 +122,183 @@ def stage_boss_type_ids(stage: dict[str, Any]) -> set[int]:
         last_wave = max(e["wave"] for e in enemies)
         boss_ids = {max((e for e in enemies if e["wave"] == last_wave), key=lambda e: e["level"])["type_id"]}
     return boss_ids
+
+
+# The enemy stats the export writes per stage enemy, with the labels the tools show.
+ENEMY_STATS = (("health", "HP"), ("attack", "ATK"), ("defence", "DEF"), ("speed", "SPD"), ("resistance", "RES"),
+               ("accuracy", "ACC"))
+NO_STATS_IN_FILE = "this knowledge file has no enemy stats; refresh_knowledge exports them"
+NO_STATS_FOR_ENEMY = "the export could not calculate this enemy's stats (no base stats or stat tables for it)"
+SLOT_BONUS_NOTE = ("this slot has its own stat changes (slot_bonus); how they combine with the stage modifiers is not "
+                   "confirmed, so treat these stats as estimates")
+ENEMY_STATS_NOTE = (
+    "Enemy stats are Trogly's calculation from the game's data at each enemy's level, with the stage modifiers. A null "
+    "stat is unknown, never zero: unknown or stats_unknown says why. RES_at_least is a lower bound for a boss whose "
+    "flat boss-only RES modifier the export left out. A wave's max_RES, min_RES and max_SPD are null when any enemy "
+    "in it has that stat unknown; known_max_RES, known_min_RES and known_max_SPD cover only the enemies whose stat is "
+    "known. Not every stage has been checked against a real battle, and RES and ACC never have.")
+ESTIMATE_MARK = " - slot_bonus estimate"
+
+
+def stage_boss_indices(stage: dict[str, Any]) -> set[int]:
+    """Positions in `stage["enemies"]` of the boss, by the same rule as `stage_boss_type_ids` but per enemy, so a boss
+    type that also appears in an earlier wave at another level counts only where it is the boss."""
+    enemies = stage["enemies"]
+    flagged = {i for i, e in enumerate(enemies) if e["is_boss"]}
+    if flagged or not stage["has_boss"] or not enemies:
+        return flagged
+    last_wave = max(e["wave"] for e in enemies)
+    return {max((i for i, e in enumerate(enemies) if e["wave"] == last_wave), key=lambda i: enemies[i]["level"])}
+
+
+def export_treats_as_boss(stage: dict[str, Any], index: int) -> bool:
+    """Whether the Agent's export applied boss-only modifiers to this enemy: the game flags it, or the stage has a boss
+    and the enemy is alone in its wave (EnemyStatsCalculator.ModifiersFor)."""
+    enemy = stage["enemies"][index]
+    alone = sum(1 for e in stage["enemies"] if e["wave"] == enemy["wave"]) == 1
+    return bool(enemy["is_boss"]) or (bool(stage["has_boss"]) and alone)
+
+
+def _res_with_skipped_flat(stage: dict[str, Any], enemy: dict[str, Any], value: float,
+                           skipped: list[dict[str, Any]]) -> int | None:
+    """The export's RES plus the boss-only RES modifiers it left out, when that is exact arithmetic on the export: no
+    left-out modifier is negative, and no percent RES modifier applies to the wave, left out or not (the export applies
+    modifiers in order, so a percent one would scale the flat ones or not depending on where it sits). Else None."""
+    if any(m["value"] < 0 for m in skipped):
+        return None
+    if any(m["stat"] == "Resistance" and not m["absolute"] and m["wave"] == enemy["wave"] for m in stage["modifiers"]):
+        return None
+    return round(value + sum(m["value"] for m in skipped))
+
+
+def enemy_stat_view(stage: dict[str, Any], index: int, bosses: set[int]) -> dict[str, Any]:
+    """One enemy's HP, ATK, DEF, SPD, RES and ACC from the export. A stat that is missing, below zero, or left without
+    the stage's boss-only modifiers is null, with the reason in `unknown`; a whole enemy without stats has
+    `stats_unknown`."""
+    enemy = stage["enemies"][index]
+    view: dict[str, Any] = {"name": enemy["name"], "level": enemy["level"], "boss": index in bosses}
+    if "stats" not in enemy or enemy["stats"] is None:
+        view.update({label: None for _, label in ENEMY_STATS})
+        view["stats_unknown"] = NO_STATS_IN_FILE if "stats" not in enemy else NO_STATS_FOR_ENEMY
+        return view
+    stats = enemy["stats"]
+    skipped: dict[str, list[dict[str, Any]]] = {}
+    if index in bosses and not export_treats_as_boss(stage, index):
+        for modifier in stage["modifiers"]:
+            if modifier["boss_only"] and modifier["wave"] == enemy["wave"]:
+                skipped.setdefault(STAT_LABELS.get(modifier["stat"], modifier["stat"]), []).append(modifier)
+    unknown: dict[str, str] = {}
+    for key, label in ENEMY_STATS:
+        value = stats.get(key)
+        if value is None:
+            unknown[label] = "not in the knowledge file"
+        elif value < 0:
+            unknown[label] = f"calculated as {value:.1f}, below zero, so the calculation is wrong for this enemy"
+        elif label in skipped:
+            at_least = _res_with_skipped_flat(stage, enemy, value, skipped[label]) if label == "RES" else None
+            if at_least is not None:
+                view["RES_at_least"] = at_least
+            texts = ", ".join(Knowledge._modifier_text(m) for m in skipped[label])
+            unknown[label] = f"the export did not apply the boss-only modifiers {texts} to this enemy"
+        else:
+            view[label] = round(value)
+            continue
+        view[label] = None
+    if unknown:
+        view["unknown"] = unknown
+    if enemy.get("slot_bonus"):
+        view["stats_note"] = SLOT_BONUS_NOTE
+    return view
+
+
+def stage_enemy_stats(stage: dict[str, Any]) -> dict[str, Any]:
+    """Per wave, each enemy's key stats and the wave's max and min RES and max SPD; the boss's stats; and a note."""
+    bosses = stage_boss_indices(stage)
+    views = [(enemy["wave"], enemy_stat_view(stage, i, bosses)) for i, enemy in enumerate(stage["enemies"])]
+    waves = []
+    for wave in sorted({w for w, _ in views}):
+        enemies = [view for w, view in views if w == wave]
+        res = [e["RES"] for e in enemies if e["RES"] is not None]
+        spd = [e["SPD"] for e in enemies if e["SPD"] is not None]
+        known = {"known_max_RES": max(res) if res else None, "known_min_RES": min(res) if res else None,
+                 "known_max_SPD": max(spd) if spd else None}
+        res_complete, spd_complete = len(res) == len(enemies), len(spd) == len(enemies)
+        entry: dict[str, Any] = {
+            "wave": wave,
+            "max_RES": known["known_max_RES"] if res_complete else None,
+            "min_RES": known["known_min_RES"] if res_complete else None,
+            "max_SPD": known["known_max_SPD"] if spd_complete else None,
+            **known,
+            "enemies": enemies,
+        }
+        unknown = [f"{e['name']} {label}" for e in enemies for label in ("RES", "SPD") if e[label] is None]
+        if unknown:
+            entry["unknown"] = unknown
+        waves.append(entry)
+    boss_stats = [{"wave": wave, **view} for wave, view in views if view["boss"]]
+    note = ENEMY_STATS_NOTE
+    if views and all("stats_unknown" in view for _, view in views):
+        note = f"No enemy stats for this stage: {views[0][1]['stats_unknown']}. " + note
+    return {"enemy_stats": waves, "boss_stats": boss_stats, "enemy_stats_note": note}
+
+
+def highest_enemy_stat(enemy_stats: list[dict[str, Any]], label: str) -> dict[str, Any]:
+    """The stage's highest value of one stat over every wave, or None when any enemy's value is unknown; the highest
+    among the enemies whose value is known; which enemies have it (marked when it is a slot_bonus estimate); and the
+    enemies whose value is unknown, with the reasons."""
+    known, unknown, reasons = [], [], []
+    for wave in enemy_stats:
+        for e in wave["enemies"]:
+            where = f"{e['name']} (wave {wave['wave']})"
+            if e[label] is not None:
+                known.append((e[label], where + (ESTIMATE_MARK if "stats_note" in e else "")))
+                continue
+            unknown.append(where)
+            reason = (e.get("unknown") or {}).get(label) or e["stats_unknown"]
+            at_least = f" (at least {e['RES_at_least']})" if label == "RES" and "RES_at_least" in e else ""
+            reasons.append(f"{where}{at_least}: {reason}")
+    top = max((value for value, _ in known), default=None)
+    top_from = list(dict.fromkeys(who for value, who in known if value == top))
+    return {"value": None if unknown else top, "from": [] if unknown else top_from, "known_value": top,
+            "known_from": top_from, "unknown_for": list(dict.fromkeys(unknown)), "reasons": list(dict.fromkeys(reasons))}
+
+
+def highest_fields(top: dict[str, Any], label: str) -> dict[str, Any]:
+    """team_candidates' fields for the stage's highest RES or SPD: the stage max (null with a note when any enemy's
+    value is unknown) and, apart, the max over the enemies whose value is known."""
+    fields: dict[str, Any] = {f"enemy_max_{label}": top["value"], f"enemy_max_{label}_from": top["from"],
+                              f"enemy_max_{label}_known": top["known_value"],
+                              f"enemy_max_{label}_known_from": top["known_from"]}
+    if top["value"] is None:
+        fields[f"enemy_max_{label}_note"] = (
+            f"The stage's highest {label} is unknown. {label} unknown for {'; '.join(top['reasons'])}. "
+            f"enemy_max_{label}_known covers only the enemies whose {label} is known, so the real highest may be "
+            "higher; never call it the stage's highest.")
+    return fields
+
+
+def acc_versus_res(accuracy: int | None, top_res: dict[str, Any]) -> dict[str, Any]:
+    """A candidate's ACC against the stage's highest RES: the plain difference and the chance that enemy resists one of
+    its debuffs (battle_rules.resist_chance, the game's rule). When the stage's highest RES is unknown, the same two
+    against the highest known RES, in fields named for leaving out the unknown enemies."""
+    view: dict[str, Any] = {"ACC_minus_enemy_max_RES": None, "resist_chance_vs_enemy_max_RES": None}
+    if accuracy is None:
+        view["ACC_note"] = "no ACC in this champion's calculated stats"
+        return view
+    if top_res["value"] is not None:
+        view["ACC_minus_enemy_max_RES"] = accuracy - top_res["value"]
+        view["resist_chance_vs_enemy_max_RES"] = _percent(battle_rules.resist_chance(accuracy, top_res["value"]))
+        return view
+    view["ACC_note"] = "the stage's highest RES is unknown (see enemy_max_RES_note)"
+    if top_res["known_value"] is not None:
+        known = top_res["known_value"]
+        view["ACC_minus_known_max_RES_excluding_unknown_enemies"] = accuracy - known
+        view["resist_chance_vs_known_max_RES_excluding_unknown_enemies"] = _percent(battle_rules.resist_chance(accuracy, known))
+    return view
+
+
+def _percent(chance: float) -> str:
+    return f"{round(chance * 100)}%"
 
 
 class Knowledge:
@@ -262,6 +440,7 @@ class Knowledge:
             ],
             "stage_modifiers": [self._modifier_text(m) for m in chosen["modifiers"]],
             "boss_kits": [self.champion_kit_by_type(type_id) for type_id in sorted(boss_ids)],
+            **stage_enemy_stats(chosen),
             "exported_at": self.raw.get("exported_at"),
         }
 
@@ -304,11 +483,20 @@ class Knowledge:
         home: Path | None = None,
         enemies: list[str] | None = None,
     ) -> dict[str, Any]:
-        """The stage's facts plus every owned champion who could fit, with what matters for picking a team."""
+        """The stage's facts plus every owned champion who could fit, with what matters for picking a team.
+
+        Against the stage's highest enemy RES each candidate gets its ACC minus that RES (a plain difference) and the
+        chance that enemy resists one of its debuffs, from the game's resist rule (`battle_rules.resist_chance`, copied
+        from BattleProcessor.IsResisted). The debuff's own placement chance and ACC or RES changes during the fight
+        are not in it, so it is not a land chance. When any enemy's RES is unknown the stage's highest RES is unknown
+        too: those fields are null, and separate fields compare against the highest known RES only. Candidate stats
+        leave out area bonuses and leader auras."""
         found = self.find_stage(location, stage, difficulty, enemies)
         if found.get("ambiguous") or "boss_kits" not in found:
             return found
         boss = found["boss_kits"][0] if found["boss_kits"] else None
+        top_res = highest_enemy_stat(found["enemy_stats"], "RES")
+        top_spd = highest_enemy_stat(found["enemy_stats"], "SPD")
         enemy_counts: dict[str, int] = {}
         for wave in found["enemy_affinities"]:
             for affinity, count in wave.items():
@@ -326,6 +514,7 @@ class Knowledge:
             hits_on_enemies = {"strong": 0, "normal": 0, "weak": 0}
             for defender, count in enemy_counts.items():
                 hits_on_enemies[_hit_kind(affinity, defender)] += count
+            versus_res = acc_versus_res(best["stats"].get("ACC"), top_res)
             candidates.append({
                 "champion": champion_type["name"],
                 "id": best["id"],
@@ -337,6 +526,7 @@ class Knowledge:
                 "hits_on_enemies": hits_on_enemies,
                 "role": champion_type["role"],
                 "stats": best["stats"],
+                **versus_res,
                 "masteries": _mastery_view(best["masteries"]),
                 "blessing": self._blessing_view(best["blessing_id"], best["awakening"] or 0),
                 "leader_skill": [self._leader_view(aura, found["area"]) for aura in champion_type.get("leader_skills") or []] or None,
@@ -362,6 +552,12 @@ class Knowledge:
             "enemy_affinities": found["enemy_affinities"],
             "stage_modifiers": found["stage_modifiers"],
             "boss": boss,
+            "enemy_stats": found["enemy_stats"],
+            "boss_stats": found["boss_stats"],
+            "enemy_stats_note": found["enemy_stats_note"],
+            **highest_fields(top_res, "RES"),
+            **highest_fields(top_spd, "SPD"),
+            "enemy_max_unknown_for": {"RES": top_res["unknown_for"], "SPD": top_spd["unknown_for"]},
             "candidates_total": len(candidates),
             "candidates": candidates[:limit],
             "note": (
@@ -373,7 +569,17 @@ class Knowledge:
                 "and skill text when the knowledge file has them; with only a code, its effect isn't known (refresh "
                 "the knowledge file to get it). leader_skill.works_here says "
                 "whether the lead applies in this area. Kit summaries come from the game's skill data; read "
-                "boss.skills passives for immunities and counters before picking."
+                "boss.skills passives for immunities and counters before picking. "
+                "enemy_max_RES is the highest RES among all the stage's enemies (all waves, see enemy_stats). It is "
+                "null when any enemy's RES is unknown (enemy_max_RES_note says whose and why); enemy_max_RES_known is "
+                "then the highest among the others only, never the stage's highest. ACC_minus_enemy_max_RES is the "
+                "candidate's ACC minus enemy_max_RES; resist_chance_vs_enemy_max_RES is the chance that enemy resists "
+                "one of the candidate's debuffs, from the game's resist rule. With enemy_max_RES unknown, the "
+                "..._excluding_unknown_enemies fields compare against enemy_max_RES_known and leave the unknown "
+                "enemies (often the boss) out. The resist chance leaves out the skill's own chance and ACC or RES "
+                "buffs and debuffs in the fight, so it is not a land chance. enemy_max_SPD works the same way. "
+                "Candidate stats do not include the account's area bonuses for this area or the leader's aura "
+                "(an ACC or SPD aura adds on top in the fight)."
             ),
         }
 
