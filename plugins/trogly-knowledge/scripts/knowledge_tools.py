@@ -133,8 +133,11 @@ NO_STATS_FOR_ENEMY = "the export could not calculate this enemy's stats (no base
 SLOT_BONUS_NOTE = ("this slot has its own stat changes (slot_bonus); how they combine with the stage modifiers is not "
                    "confirmed, so treat these stats as estimates")
 ENEMY_STATS_NOTE = (
-    "Enemy stats are Trogly's calculation from the game's data at each enemy's level, with the stage modifiers. A null "
-    "stat is unknown, never zero: unknown or stats_unknown says why. RES_at_least is a lower bound for a boss whose "
+    "Enemy stats are Trogly's calculation from the game's data at each enemy's level, with the stage modifiers and "
+    "the aura of the wave's leader (the enemy in the wave's lowest slot) when it works in that area, for the enemies "
+    "of its affinity or faction when it names one (older exports left the aura out; refresh_knowledge fixes that). "
+    "A null stat is "
+    "unknown, never zero: unknown or stats_unknown says why. RES_at_least is a lower bound for a boss whose "
     "flat boss-only RES modifier the export left out (older exports left out the boss-only modifiers of a boss that "
     "shares its wave; refresh_knowledge with a current Agent fixes that). A wave's max_RES, min_RES and max_SPD are "
     "null when any enemy in it has that stat unknown; known_max_RES, known_min_RES and known_max_SPD cover only the "

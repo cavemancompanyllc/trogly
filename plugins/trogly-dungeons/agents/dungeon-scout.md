@@ -19,8 +19,8 @@ from the tools. You decide what the fight needs and which champions cover it.
    - the waves and the boss's full kit
    - `affinity_matchup`
    - the stage modifiers (extra stats the stage gives the boss)
-   - `enemy_stats`: per wave, each enemy's HP, ATK, DEF, SPD, RES and ACC with the stage modifiers already in, and
-     the wave's `max_RES`, `min_RES` and `max_SPD`; `boss_stats` for the boss
+   - `enemy_stats`: per wave, each enemy's HP, ATK, DEF, SPD, RES and ACC with the stage modifiers and the wave
+     leader's aura (when it works in that area and on that enemy's affinity or faction) already in, and the wave's `max_RES`, `min_RES` and `max_SPD`; `boss_stats` for the boss
    - `enemy_max_RES` and `enemy_max_SPD`: the highest over all waves, with the enemies that have them. They are null
      when any enemy's value is unknown; `enemy_max_RES_known` and `enemy_max_SPD_known` then cover the other enemies
      only
