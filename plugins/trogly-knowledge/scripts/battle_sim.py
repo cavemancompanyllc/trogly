@@ -55,6 +55,8 @@ POINT_STATUSES = {
     "IncreaseCriticalDamage": ("critical_damage", 1), "DecreaseCriticalDamage": ("critical_damage", -1),
 }
 SKIP_TURN = {"Stun", "Freeze", "Sleep", "Fear1", "Fear2", "Petrification"}
+# Fear and True Fear take their holder's turn only at their effect's chance (Battle.skips_turn).
+FEAR = {"Fear1", "Fear2"}
 POISON = {"ContinuousDamage5p": 0.05, "ContinuousDamage025p": 0.025}
 HP_BURN_SHARE = 0.03
 HEAL_OVER_TIME = {"ContinuousHeal15p": 0.15, "ContinuousHeal075p": 0.075}
@@ -669,7 +671,7 @@ class Battle:
         if not actor.alive:
             self.log(entry, "-", notes)
             return
-        if any(status_family(s.name) in SKIP_TURN or s.name in SKIP_TURN for s in actor.statuses):
+        if self.skips_turn(actor):
             notes.append("skips the turn (crowd control)")
             self.end_turn(actor)
             self.log(entry, "-", notes)
@@ -687,6 +689,26 @@ class Battle:
         self.settle_deaths()
         self.end_turn(actor)
         self.log(entry, f"{skill.label} {skill.name}" if skill else "-", notes)
+
+    def skips_turn(self, actor: Fighter) -> bool:
+        """Stun, Freeze, Sleep and Petrification take the turn. Fear and True Fear take it only at their status effect's
+        chance (the game data's Fear effect on FearProcessing: 50%), one roll for the turn; the turn counts either way.
+        Three recorded Hydra fights: 29 of the 65 champion turns that began under Fear or True Fear (and nothing else
+        that skips a turn) went by without a skill."""
+        names = {s.name for s in actor.statuses}
+        if any(status_family(name) in SKIP_TURN or name in SKIP_TURN for name in names - FEAR):
+            return True
+        fears = names & FEAR
+        if not fears:
+            return False
+        chance = max(self.fear_chance(name) for name in fears)
+        return chance >= 1 or self.rng.random() < chance
+
+    def fear_chance(self, name: str) -> float:
+        """The chance a Fear status takes its holder's turn: its effect's chance, all of it when the data has none."""
+        effect = (self.sim.status_types.get(name) or {}).get("effect") or {}
+        chance = effect.get("chance") if effect.get("kind") == "Fear" else None
+        return 1.0 if chance is None else float(chance)
 
     def log(self, entry: dict[str, Any], skill: str, notes: list[str]) -> None:
         if not self.record or len(self.timeline) >= TIMELINE_LIMIT:
@@ -1085,7 +1107,20 @@ class Battle:
             if effect.get("id") is not None:
                 context.reached[effect["id"]] = revived
         elif kind in ("IncreaseStamina", "ReduceStamina"):
+            # A steal (Thieving Jaws: half the target's Turn Meter, REL_TRG_STAMINA, then -CHANGED_STAMINA_AMOUNT to
+            # its owner) gives the owner what the reduction took. A recorded Hydra fight: in each of 33 Thieving Jaws
+            # uses the head gained what the champion whose buffs it stole lost, half of that champion's Turn Meter.
+            # CHANGED_STAMINA_AMOUNT is the change of the effect the give-back's relation names: nothing when that one
+            # didn't run (its condition failed: Coup de Grace on a stunned target, the other branch of a paired steal),
+            # not known when it changed several fighters' meters or the relation names no effect. A relation naming an
+            # effect container rather than an effect (Stoke the Flames: a negative id) finds no recorded change and
+            # gives nothing, unchecked against the game.
+            related = (effect.get("relation") or {}).get("effect_id")
+            paired = context.stamina_changes.get(related, []) if related is not None else None
+            changed = None if paired is None or len(paired) > 1 else sum(paired)
+            changes: list[int] = []
             for target in targets:
+                changes.append(0)
                 if kind == "ReduceStamina" and "__ReduceStamina" in target.immune:
                     continue
                 if chance is not None and self.rng.random() >= chance:
@@ -1093,11 +1128,16 @@ class Battle:
                 context.went_off = True
                 if kind == "ReduceStamina" and self.resisted(actor, target, "Turn Meter reduction"):
                     continue
-                amount = stamina_change(effect.get("multiplier"), target.stamina, self.sim.to_turn)
+                relation = target.stamina if effect.get("target") == "RelationTarget" else None
+                amount = stamina_change(effect.get("multiplier"), target.stamina, self.sim.to_turn, relation, changed)
                 if amount is None:
                     self.sim.miss(actor, f"{context.skill.name}: turn meter formula {effect.get('multiplier')}")
                     continue
-                target.stamina = target.stamina + amount if kind == "IncreaseStamina" else max(target.stamina - amount, 0)
+                before = target.stamina
+                target.stamina = max(target.stamina + amount if kind == "IncreaseStamina" else target.stamina - amount, 0)
+                changes[-1] = target.stamina - before
+            if effect.get("id") is not None:
+                context.stamina_changes[effect["id"]] = changes
         elif kind == "ExtraTurn":
             if chance is None or self.rng.random() < chance:
                 context.went_off = True
@@ -2082,17 +2122,20 @@ class Battle:
         # A counterattack's status on the champion whose turn it is skips that turn's countdown too: in recorded Clan
         # Boss fights Ezio's counter placed Decrease DEF 60% (2 turns) on the Demon Lord during its turn 15 times, and
         # the boss still had all 2 turns of it (3 with Master Hexer) at the next turn, one at 1 turn refreshed included.
-        countered = self.countering is not None and target is self.turn_owner
+        # So does any status placed or refreshed on the fighter whose turn it is, by anyone, the holder included. In three
+        # recorded Hydra fights the Head of Torment's passive placed True Fear (1 turn) on a champion attacking it during
+        # that champion's turn 81 times, and all 81 still had their turn after it (17 of them already had True Fear). In
+        # recorded Clan Boss and Hydra fights a champion refreshing its own Perfect Veil in its turn kept both turns 140
+        # times in 140, and its own Reduce Damage Taken at 1 turn went back to 2 or 3 in 20 of 21.
+        on_turn_owner = target is self.turn_owner
         if existing is not None:
             existing.turns = max(existing.turns, turns)
             existing.value = max(existing.value, value)
             existing.producer = actor
-            existing.fresh = existing.fresh or countered
+            existing.fresh = existing.fresh or on_turn_owner
         else:
-            # Only a status placed on its producer during the producer's own turn skips that turn's countdown; one a
-            # passive places on its owner during someone else's turn counts down at the end of the owner's next turn.
-            target.statuses.append(Status(name, turns, actor, buff, value,
-                                          fresh=(target is actor and self.turn_owner in (None, actor)) or countered))
+            # One placed during someone else's turn counts down at the end of its holder's next turn.
+            target.statuses.append(Status(name, turns, actor, buff, value, fresh=on_turn_owner))
         notes.append(f"{name} on {target.name}")
 
     def duration_bonus(self, name: str, buff: bool, context: "SkillContext", target: Fighter, notes: list[str]) -> int:
@@ -2160,14 +2203,23 @@ def damage_phase(passive: dict[str, Any]) -> str:
     return next((phase for phase in DAMAGE_PHASES if phase in named), DAMAGE_CHANGE_KINDS[passive["kind"]])
 
 
-def stamina_change(text: str | None, current: int, full: int) -> int | None:
+def stamina_change(text: str | None, current: int, full: int, relation: int | None = None,
+                   changed: int | None = None) -> int | None:
+    """A Turn Meter effect's amount (raw): a share of a full meter, of the target's meter, of the relation target's
+    (`relation`: given only when the effect's target is the relation target), or of the change the skill's latest Turn
+    Meter effect made (`changed`, signed: a reduction is negative, so -CHANGED_STAMINA_AMOUNT gives back what it took).
+    None when the formula is another shape or names a value it isn't given."""
     if not text:
         return None
     compact = text.replace(" ", "")
-    for variable, basis in (("MAX_STAMINA", full), ("TRG_STAMINA", current)):
-        match = re.fullmatch(rf"(?:([\d.]+)\*)?{variable}(?:\*([\d.]+))?", compact)
+    for variable, basis in (("MAX_STAMINA", full), ("TRG_STAMINA", current), ("REL_TRG_STAMINA", relation),
+                            ("CHANGED_STAMINA_AMOUNT", changed)):
+        match = re.fullmatch(rf"(-)?(?:([\d.]+)\*)?{variable}(?:\*([\d.]+))?", compact)
         if match:
-            return mul(basis, to_raw(float(match.group(1) or match.group(2) or 1)))
+            if basis is None:
+                return None
+            amount = mul(basis, to_raw(float(match.group(2) or match.group(3) or 1)))
+            return -amount if match.group(1) else amount
     return None
 
 
@@ -2254,6 +2306,9 @@ class SkillContext:
     relation_target: Fighter | None = None  # a hit-phase passive: the target of the hit that set it off
     hit_value: float | None = None  # a hit-phase passive: that hit's value before DEF and damage-taken changes
     went_off: bool = False  # an effect got past its condition and chance roll: starts a blessing's cooldown
+    # The Turn Meter changes (raw, signed) each of the skill's Turn Meter effects made, by effect id: one per fighter it
+    # reached, 0 for one it resisted or missed (CHANGED_STAMINA_AMOUNT of an effect related to it).
+    stamina_changes: dict[Any, list[int]] = field(default_factory=dict)
 
 
 class Resolver:

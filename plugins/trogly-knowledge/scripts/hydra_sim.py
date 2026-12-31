@@ -194,7 +194,8 @@ class HydraSimulator(Simulator):
 
 
 class HydraBattle(Battle):
-    """One Hydra battle: champions hit the first standing head in the focus order; heads pick champions with the Clever brain."""
+    """One Hydra battle: champions hit the first standing head in the focus order, else pick as on auto (auto_target);
+    heads pick champions with the Clever brain."""
 
     encounter_kinds = frozenset({"PlaceHungerCounter", "SetHungerCounter", "ApplyCounter", "SetHydraHitCounter"})
 
@@ -418,7 +419,7 @@ class HydraBattle(Battle):
         passive = next((p for p in chosen.passives if p["kind"] == "ChangeSkillTarget"), None)
         if passive is None or actor.side != "team" or chosen.has("Mark"):
             return chosen
-        if not any(e["kind"] == "Damage" and e.get("target") == "Target" and not e.get("passive") for e in skill.effects):
+        if not hits_its_target(skill):
             return chosen
         others = [f for f in self.fighters if f.side == chosen.side and f.alive and f is not chosen]
         chance = passive.get("chance")
@@ -509,7 +510,21 @@ class HydraBattle(Battle):
             head = next((e for e in alive if e.name.lower() == name), None)
             if head is not None:
                 return self.redirect(actor, skill, head)
-        return self.redirect(actor, skill, alive[0])
+        return self.redirect(actor, skill, self.auto_target(actor, skill, alive))
+
+    def auto_target(self, actor: Fighter, skill: sim_core.Skill, heads: list[Fighter]) -> Fighter:
+        """The head a champion on auto picks when no focus head stands. A skill with a damage effect on its chosen
+        target goes to a head that is digesting a champion, and otherwise (or among several digesting heads) to the
+        head the shared Clever brain scores best (Battle.clever_target: affinity, debuffs, HP under 80%), as the heads
+        score champions. Any other skill (AoE damage, buffs, debuffs on every head) names the first standing head.
+        Seven recorded Hydra fights, four teams: the Clever pick (or Mischief's redirect away from it) matched 121 of
+        177 single-target choices, and 146 of 177 with the digesting rule; the first standing head matched 46. The
+        digesting head took 40 of 44 such choices (the other 4: Mischief digesting, redirected). AoE skills named the
+        first standing head 106 times in 114. The other 31 single-target picks stay unexplained (hydra_assumptions)."""
+        if not hits_its_target(skill):
+            return heads[0]
+        digesting = [head for head in heads if self.digesting(head)]
+        return self.clever_target(actor, skill, digesting or heads)
 
     def receive(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
         """A hit (not damage over time, not reflected damage) on a head with Wrath's counter adds 1 to it, unless the head
@@ -620,6 +635,11 @@ class HydraBattle(Battle):
             if fighter.alive:
                 self.fire(fighter, {"HydraHeadGrown"}, [], kinds={"GrowHydraHead"}, other=head)
         return head
+
+
+def hits_its_target(skill: sim_core.Skill) -> bool:
+    """The skill has a damage effect on its chosen target (not only AoE damage, not a passive's)."""
+    return any(e["kind"] == "Damage" and e.get("target") == "Target" and not e.get("passive") for e in skill.effects)
 
 
 def head_brain(fighter: Fighter) -> str | None:
@@ -745,11 +765,20 @@ def hydra_assumptions(sim: HydraSimulator, assumed_limit: bool, limit: int, defa
          "A decapitated head stays down for the rest of the battle: this knowledge file has no hero variants (necks), "
          "so long battles read low. Run refresh_knowledge."),
         devour_note(sim),
-        "Champions attack the first standing head in the focus order (then the first standing head); a Provoked champion "
-        "attacks its provoker. Mischief sends 75% of single-target attacks aimed at it to a random other head unless it "
-        "is Hexed. Heads use their skills newest-first with their own AI rules from the game's code (Mischief uses A2 "
-        "only with a buff other than Share Damage on it; Decay's A3 goes to the most injured head), and pick which "
-        "champion to hit with the game's shared Clever brain scoring (damage estimated as normal hits).",
+        "Champions attack the first standing head in the focus order; with no focus head standing they pick as on auto "
+        "in recorded fights: a single-target attack goes to a head digesting a champion, otherwise to the head the "
+        "game's shared Clever brain scores best (affinity, debuffs, HP under 80%), and an AoE skill names the first "
+        "standing head. This matched 146 of 177 recorded single-target picks; the other 31 are unexplained, mostly "
+        "Torment against Wrath with close scores. They include 3 picks of a neck: champions hit a neck 3 times out of "
+        "3 though Clever scored a head higher, so scoring necks like heads (assumed) misses those picks. On a Clever "
+        "tie the earlier head in battle order wins (recorded near ties: 23 of 28). The simulator puts a regrown head "
+        "and a neck after the heads already standing; in the recorded list a regrown head comes last, but a neck "
+        "keeps its head's place, so once a head becomes a neck the first standing head and the tie order can differ "
+        "from the game's. A Provoked champion attacks its provoker. Mischief sends 75% of single-target attacks "
+        "aimed at it to a random other head unless it is Hexed. Heads use their skills newest-first with their own AI "
+        "rules from the game's code (Mischief uses A2 only with a buff other than Share Damage on it; Decay's A3 goes "
+        "to the most injured head), and pick which champion to hit with the game's shared Clever brain scoring "
+        "(damage estimated as normal hits).",
         "The score counts damage the heads' Cocoons (Decay's Life Barrier, 20% of the head's MAX HP for 4 turns) and "
         "Digestion absorb, as the game's result does; a Shield's doesn't. Damage empties a Shield, then a Cocoon, then "
         "Digestion, then takes HP (Shield before Digestion and Cocoon before Digestion are recorded; Shield before "

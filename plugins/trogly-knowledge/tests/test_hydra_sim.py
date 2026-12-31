@@ -414,6 +414,91 @@ def test_mischief_sends_single_target_attacks_to_another_head(knowledge):
     assert battle.pick_target(hero, aoe, [hero], [decay, torment]) is torment
 
 
+def auto_battle(knowledge):
+    """A Spirit champion (strong against Torment, Force) with no focus: Decay (Spirit) stands first."""
+    sim = hydra_sim.HydraSimulator(knowledge, STATE)
+    heads = sim.head_fighters(sim.hydra_stage("Normal", None)["stage"])
+    hero, decay, torment = sim.fresh_copy(sim.team_fighters(team("Poisoner")) + heads)
+    hero.affinity = "Spirit"
+    return hydra_sim.HydraBattle(sim, [hero, decay, torment], 1, record=False, focus=[]), hero, decay, torment
+
+
+def test_with_no_focus_a_single_target_attack_goes_to_the_head_the_clever_brain_scores_best(knowledge):
+    battle, hero, decay, torment = auto_battle(knowledge)
+    jab = hero.skills[0]
+    assert battle.pick_target(hero, jab, [hero], [decay, torment]) is torment
+    # Mischief's redirect still applies to the auto pick.
+    torment.passives.append({**effect("ChangeSkillTarget", "RandomAlly", chance=1.0), "exclude": "Producer",
+                             "passive": True, "relation": {"effect_id": None, "kinds": [], "phases": ["BeforeSkillProcessed"]}})
+    assert battle.pick_target(hero, jab, [hero], [decay, torment]) is decay
+    assert battle.redirects == 1
+
+
+def test_with_no_focus_a_single_target_attack_goes_to_the_head_digesting_a_champion(knowledge):
+    battle, hero, decay, torment = auto_battle(knowledge)
+    decay.statuses.append(battle_sim.Status("Digestion", 3, decay, False, 1000.0, special=True))
+    assert battle.pick_target(hero, hero.skills[0], [hero], [decay, torment]) is decay
+
+
+def test_with_no_focus_an_aoe_skill_names_the_first_standing_head(knowledge):
+    battle, hero, decay, torment = auto_battle(knowledge)
+    aoe = battle_sim.Skill("A2", "Sweep", 99, 3, 0, "AliveEnemies", [effect("Damage", "AllEnemies", "1*ATK")])
+    assert battle.pick_target(hero, aoe, [hero], [decay, torment]) is decay
+
+
+def test_with_no_focus_a_single_target_skill_without_damage_names_the_first_standing_head(knowledge):
+    # Clever would pick at random for a skill without damage; on auto it names the first standing head every time.
+    hex_ = battle_sim.Skill("A2", "Hex", 98, 3, 0, "AliveEnemies",
+                            [effect("ApplyDebuff", "Target", statuses=[("DecreaseDefence60", 2)])])
+    for seed in range(1, 9):
+        battle, hero, decay, torment = auto_battle(knowledge)
+        battle.rng.seed(seed)
+        assert battle.pick_target(hero, hex_, [hero], [decay, torment]) is decay
+        decay.alive = False
+        assert battle.pick_target(hero, hex_, [hero], [decay, torment]) is torment
+
+
+def test_a_provoked_champion_hits_its_provoker_over_the_auto_pick(knowledge):
+    battle, hero, decay, torment = auto_battle(knowledge)
+    hero.statuses.append(battle_sim.Status("Provoke", 1, decay, False))
+    assert battle.pick_target(hero, hero.skills[0], [hero], [decay, torment]) is decay  # over the Clever pick
+    hero.statuses = [battle_sim.Status("Provoke", 1, torment, False)]
+    decay.statuses.append(battle_sim.Status("Digestion", 3, decay, False, 1000.0, special=True))
+    assert battle.pick_target(hero, hero.skills[0], [hero], [decay, torment]) is torment  # over the digesting head
+
+
+def test_with_no_focus_a_dead_digesting_head_is_passed_over_for_the_clever_pick(knowledge):
+    battle, hero, decay, torment = auto_battle(knowledge)
+    hero.affinity = "Magic"  # strong against Decay: Clever would take it if it stood
+    decay.statuses.append(battle_sim.Status("Digestion", 3, decay, False, 1000.0, special=True))
+    decay.alive = False
+    assert battle.pick_target(hero, hero.skills[0], [hero], [decay, torment]) is torment
+
+
+def test_with_no_focus_the_clever_brain_picks_among_several_digesting_heads(knowledge):
+    battle, hero, decay, torment = auto_battle(knowledge)
+    for head in (decay, torment):
+        head.statuses.append(battle_sim.Status("Digestion", 3, head, False, 1000.0, special=True))
+    assert battle.pick_target(hero, hero.skills[0], [hero], [decay, torment]) is torment
+
+
+def test_with_no_focus_a_neck_is_a_head_like_any_other(knowledge):
+    # Necks can be chosen: a recorded fight's champions on auto hit a neck with single-target skills.
+    with_necks(knowledge, grow_self=1)
+    battle, hero, decay, torment = auto_battle(knowledge)
+    neck = battle.sim.neck_fighter(torment, battle.sim.variants[7])
+    torment.alive = False
+    battle.fighters.append(neck)
+    assert battle.pick_target(hero, hero.skills[0], [hero], [decay, torment, neck]) is neck
+
+
+def test_a_focus_head_overrides_the_auto_pick(knowledge):
+    battle, hero, decay, torment = auto_battle(knowledge)
+    battle.focus = ["head of decay"]
+    torment.statuses.append(battle_sim.Status("Digestion", 3, torment, False, 1000.0, special=True))
+    assert battle.pick_target(hero, hero.skills[0], [hero], [decay, torment]) is decay
+
+
 def test_a_head_does_not_choose_a_hidden_champion(knowledge):
     sim = hydra_sim.HydraSimulator(knowledge, STATE)
     heads = sim.head_fighters(sim.hydra_stage("Normal", None)["stage"])

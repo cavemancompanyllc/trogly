@@ -2569,6 +2569,183 @@ def test_a_counters_debuff_on_the_boss_skips_the_bosses_countdown(knowledge, mon
     assert [(s.name, s.turns) for s in boss.statuses] == [("DecreaseDefence60", 1)]
 
 
+TRUE_FEAR = {"name": "Fear2", "turns": 1, "unresistable_condition": "1"}
+
+
+def test_a_status_another_places_on_the_turn_owner_skips_that_turns_countdown(knowledge):
+    # The Head of Torment's passive puts True Fear (1 turn) on the champion attacking it, during that champion's turn:
+    # recorded, it still had its turn after that turn ended, a refreshed one too.
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    passive = battle_sim.SkillContext(boss, boss.skills[0], hero, passive=True, owner_produces=False)
+    battle.turn_owner = hero
+    battle.place_status(TRUE_FEAR, False, None, passive, hero, [])
+    battle.end_turn(hero)
+    assert [(s.name, s.turns) for s in hero.statuses] == [("Fear2", 1)]
+    battle.end_turn(hero)
+    assert hero.statuses == []
+    hero.statuses = [battle_sim.Status("Fear2", 1, boss, False)]
+    battle.place_status(TRUE_FEAR, False, None, passive, hero, [])
+    battle.end_turn(hero)
+    assert [(s.name, s.turns) for s in hero.statuses] == [("Fear2", 1)]
+    # Placed during someone else's turn, it counts down at the end of its holder's next turn.
+    hero.statuses, battle.turn_owner = [], boss
+    battle.place_status(TRUE_FEAR, False, None, passive, hero, [])
+    battle.end_turn(hero)
+    assert hero.statuses == []
+
+
+def test_a_status_its_holder_refreshes_in_its_own_turn_skips_that_turns_countdown(knowledge):
+    # Recorded: a champion's own Perfect Veil refreshed in its turn still had both turns after it; its own Reduce Damage
+    # Taken at 1 turn went back to 2.
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    own = battle_sim.SkillContext(hero, hero.skills[0], hero)
+    battle.turn_owner = hero
+    hero.statuses = [battle_sim.Status("ReduceDamageTaken25", 1, hero, True)]
+    battle.place_status({"name": "ReduceDamageTaken25", "turns": 2}, True, None, own, hero, [])
+    battle.end_turn(hero)
+    assert [(s.name, s.turns) for s in hero.statuses] == [("ReduceDamageTaken25", 2)]
+
+
+def test_a_status_its_holder_places_at_the_battles_start_counts_down_at_its_first_turn(knowledge):
+    # Recorded: a Perfect Veil a champion placed on itself at the battle's start lost a turn at the end of its first turn.
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    own = battle_sim.SkillContext(hero, hero.skills[0], hero, passive=True)
+    assert battle.turn_owner is None
+    battle.place_status({"name": "Invisible2", "turns": 2}, True, None, own, hero, [])
+    battle.end_turn(hero)
+    assert [(s.name, s.turns) for s in hero.statuses] == [("Invisible2", 1)]
+
+
+FEAR_TYPES = {"Fear2": {"id": 491, "effect": {"kind": "Fear", "chance": 0.5, "target": "Owner",
+                                              "condition": "ownerIsSkillProducer",
+                                              "relation": {"effect_id": None, "kinds": [], "phases": ["FearProcessing"]}}}}
+
+
+def test_fear_takes_the_turn_only_at_its_effects_chance(knowledge):
+    sim, battle, hero, boss, _ = one_battle(knowledge, FEAR_TYPES)
+    hero.statuses = [battle_sim.Status("Fear2", 1, boss, False)]
+    battle.rng.random = Rolls([0.7, 0.3])
+    assert not battle.skips_turn(hero)
+    assert battle.skips_turn(hero)
+    # The turn counts either way; the one the roll lets through uses a skill.
+    battle.rng.random, battle.record = Rolls([0.7]), True
+    battle.take_turn(hero)
+    assert hero.turns_taken == 1 and battle.timeline[-1]["skill"] != "-"
+    # Stun takes the turn without a roll, Fear with it too.
+    hero.statuses = [battle_sim.Status("Fear2", 1, boss, False), battle_sim.Status("Stun", 1, boss, False)]
+    battle.rng.random = Rolls([])
+    assert battle.skips_turn(hero) and battle.rng.random.taken == []
+    # A knowledge file without the Fear effect's chance: Fear takes every turn.
+    _, old, hero, boss, _ = one_battle(knowledge, {})
+    hero.statuses = [battle_sim.Status("Fear2", 1, boss, False)]
+    old.rng.random = Rolls([0.7])
+    assert old.skips_turn(hero) and old.rng.random.taken == []
+    # Only a Fear effect's chance counts: a status of another kind with a chance takes the turn without a roll.
+    other = {"Fear2": {**FEAR_TYPES["Fear2"], "effect": {**FEAR_TYPES["Fear2"]["effect"], "kind": "Stun"}}}
+    _, odd, hero, boss, _ = one_battle(knowledge, other)
+    hero.statuses = [battle_sim.Status("Fear2", 1, boss, False)]
+    odd.rng.random = Rolls([0.7])
+    assert odd.skips_turn(hero) and odd.rng.random.taken == []
+
+
+def tm(kind, target, multiplier, effect_id, related=None, condition=None):
+    """A Turn Meter effect with its id and the effect its relation names."""
+    return {**effect(kind, target, multiplier, condition=condition), "id": effect_id,
+            "relation": {"effect_id": related, "kinds": [], "phases": []}}
+
+
+def tm_battle(knowledge, monkeypatch, effects, hero_meter=10, boss_meter=60):
+    knowledge.raw["skills"]["11"] = skill("Jaws", effects=effects)
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    monkeypatch.setattr(battle, "resisted", lambda actor, target, what: False)
+    hero.stamina, boss.stamina = battle_sim.to_raw(hero_meter), battle_sim.to_raw(boss_meter)
+    battle.turn_owner = hero
+    return sim, battle, hero, boss
+
+
+JAWS_HIT = {**effect("Damage", multiplier="1*ATK"), "id": 1}
+
+
+def test_a_turn_meter_steal_gives_the_thief_what_the_target_lost(knowledge, monkeypatch):
+    # Thieving Jaws: half the target's Turn Meter comes off (REL_TRG_STAMINA) and goes to its owner (-CHANGED_STAMINA_AMOUNT).
+    sim, battle, hero, boss = tm_battle(knowledge, monkeypatch, [
+        JAWS_HIT, tm("ReduceStamina", "RelationTarget", "0.5*REL_TRG_STAMINA", 2, related=1),
+        tm("IncreaseStamina", "Owner", "-CHANGED_STAMINA_AMOUNT", 3, related=2)])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert (boss.stamina, hero.stamina) == (battle_sim.to_raw(30), battle_sim.to_raw(40))
+    assert "Poisoner" not in sim.missing
+    # A resisted reduction takes nothing, so the owner gains nothing.
+    monkeypatch.setattr(battle, "resisted", lambda actor, target, what: True)
+    battle.use_skill(hero, hero.skills[0], [])
+    assert (boss.stamina, hero.stamina) == (battle_sim.to_raw(30), battle_sim.to_raw(40))
+
+
+def test_a_paired_steal_gives_back_only_what_its_own_branch_took(knowledge, monkeypatch):
+    # Clever Brutality: two reductions behind opposite conditions, each with its own give-back. Only the branch that ran
+    # gives anything; the other give-back reads its own branch, which took nothing.
+    sim, battle, hero, boss = tm_battle(knowledge, monkeypatch, [
+        JAWS_HIT,
+        tm("ReduceStamina", "RelationTarget", "0.5*MAX_STAMINA", 2, related=1, condition="HP_PERC>=0.5"),
+        tm("ReduceStamina", "RelationTarget", "MAX_STAMINA", 3, related=1, condition="HP_PERC<0.5"),
+        tm("IncreaseStamina", "Owner", "-CHANGED_STAMINA_AMOUNT", 4, related=2),
+        tm("IncreaseStamina", "Owner", "-CHANGED_STAMINA_AMOUNT", 5, related=3)])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert (boss.stamina, hero.stamina) == (battle_sim.to_raw(10), battle_sim.to_raw(60))
+    assert "Poisoner" not in sim.missing
+
+
+def test_a_give_back_after_a_reduction_that_did_not_run_gives_nothing(knowledge, monkeypatch):
+    # Coup de Grace on a stunned target: the reduction's condition fails, so the give-back has nothing to give.
+    sim, battle, hero, boss = tm_battle(knowledge, monkeypatch, [
+        JAWS_HIT, tm("ReduceStamina", "Target", "0.5*MAX_STAMINA", 2, condition="HP_PERC<0.5"),
+        tm("IncreaseStamina", "RelationProducer", "-CHANGED_STAMINA_AMOUNT", 3, related=2)])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert (boss.stamina, hero.stamina) == (battle_sim.to_raw(60), battle_sim.to_raw(10))
+    assert "Poisoner" not in sim.missing
+
+
+def test_a_give_back_after_a_reduction_on_several_enemies_is_not_guessed(knowledge, monkeypatch):
+    sim, battle, hero, boss = tm_battle(knowledge, monkeypatch, [
+        JAWS_HIT, tm("ReduceStamina", "AllEnemies", "0.25*MAX_STAMINA", 2),
+        tm("IncreaseStamina", "Owner", "-CHANGED_STAMINA_AMOUNT", 3, related=2)])
+    second = sim.fresh_copy([boss])[0]
+    second.name, second.stamina = "Demon Lord 2", battle_sim.to_raw(60)
+    battle.fighters.append(second)
+    battle.use_skill(hero, hero.skills[0], [])
+    assert (boss.stamina, second.stamina) == (battle_sim.to_raw(35), battle_sim.to_raw(35))
+    assert hero.stamina == battle_sim.to_raw(10)
+    assert any("-CHANGED_STAMINA_AMOUNT" in item for item in sim.missing["Poisoner"])
+
+
+def test_a_give_back_whose_relation_names_no_effect_is_not_simulated(knowledge, monkeypatch):
+    # Fair Wind: its relation names kinds of effect, not one effect, so which change to give back isn't known.
+    sim, battle, hero, boss = tm_battle(knowledge, monkeypatch, [
+        JAWS_HIT, tm("ReduceStamina", "RelationTarget", "0.5*MAX_STAMINA", 2, related=1),
+        tm("IncreaseStamina", "Owner", "-CHANGED_STAMINA_AMOUNT", 3)])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert (boss.stamina, hero.stamina) == (battle_sim.to_raw(10), battle_sim.to_raw(10))
+    assert any("-CHANGED_STAMINA_AMOUNT" in item for item in sim.missing["Poisoner"])
+
+
+def test_the_relation_targets_meter_counts_only_on_the_relation_target(knowledge, monkeypatch):
+    # REL_TRG_STAMINA on an effect aimed at its owner isn't the owner's own meter: not simulated.
+    sim, battle, hero, boss = tm_battle(knowledge, monkeypatch, [
+        JAWS_HIT, tm("IncreaseStamina", "Owner", "REL_TRG_STAMINA", 2, related=1)])
+    battle.use_skill(hero, hero.skills[0], [])
+    assert hero.stamina == battle_sim.to_raw(10)
+    assert any("REL_TRG_STAMINA" in item for item in sim.missing["Poisoner"])
+
+
+def test_a_turn_meter_change_never_leaves_a_meter_below_zero(knowledge, monkeypatch):
+    # Giving back the negative of a fill takes Turn Meter away, but no further than empty.
+    sim, battle, hero, boss = tm_battle(knowledge, monkeypatch, [
+        JAWS_HIT, tm("IncreaseStamina", "Target", "0.3*MAX_STAMINA", 2),
+        tm("IncreaseStamina", "Owner", "-CHANGED_STAMINA_AMOUNT", 3, related=2)])
+    battle.use_skill(hero, hero.skills[0], [])
+    fill = battle_sim.stamina_change("0.3*MAX_STAMINA", 0, battle_sim.to_raw(100))
+    assert (boss.stamina, hero.stamina) == (battle_sim.to_raw(60) + fill, 0)
+
+
 def test_a_counterattack_sets_off_no_counterattack(knowledge, monkeypatch):
     battle, fighters = counter_battle(knowledge, monkeypatch, rolls=[0.1, 0.1])
     boss = fighters["Demon Lord"]
