@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import battle_sim  # noqa: E402
 import hydra_sim  # noqa: E402
 from knowledge_tools import Knowledge  # noqa: E402
-from test_battle_sim import KNOWLEDGE, STATE, champion_type, effect, glorious_return, skill  # noqa: E402
+from test_battle_sim import (KNOWLEDGE, SELF_REVIVE, STATE, WHILE_DEAD_SPLIT, champion_type, effect,  # noqa: E402
+                              glorious_return, skill)
 
 HEAD_STATS = {"health": 60_000, "attack": 500, "defence": 300, "speed": 90, "resistance": 50, "accuracy": 50,
               "critical_chance": 0.0, "critical_damage": 0.5}
@@ -720,3 +721,43 @@ def test_the_score_adds_absorbed_damage_to_hp_damage(knowledge):
     assert result["damage"]["mean"] == pytest.approx(result["hp_damage"] + absorbed, abs=2)
     assert sum(result["damage_by_head"].values()) == pytest.approx(result["damage"]["mean"], abs=4)
     assert sum(result["hp_damage_by_head"].values()) == pytest.approx(result["hp_damage"], abs=4)
+
+
+def self_reviving_tank(knowledge, effects=SELF_REVIVE):
+    """The Tank gets a skill that counts the turn starts while it is dead and revives it at the fourth."""
+    knowledge.raw["skills"]["32"] = skill("Unbeatable [P]", targets=None, effects=effects)
+    tank = next(t for t in knowledge.raw["champion_types"] if t["type_id"] == 3)
+    tank["skill_ids"] = [31, 32]
+    return devour_battle(knowledge)
+
+
+def test_a_swallowed_champion_isnt_dead_so_its_count_of_turns_dead_stands_still(knowledge):
+    # Recorded Hydra snapshots: a swallowed champion is devoured but not dead until digestion kills it.
+    sim, battle, (poisoner, medic, tank, decay, torment) = self_reviving_tank(knowledge)
+    tank.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, tank)
+    for _ in range(5):
+        battle.fire(tank, battle_sim.TURN_START_PHASES, [])
+    assert not tank.alive and tank.counters.get("hero:1", 0) == 0
+
+
+def test_a_digested_champion_counts_its_turns_dead_but_its_own_revive_cant_reach_it(knowledge):
+    sim, battle, (poisoner, medic, tank, decay, torment) = self_reviving_tank(knowledge)
+    tank.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, tank)
+    for _ in range(3):
+        battle.end_turn(decay)
+    assert battle.devours[0]["outcome"] == "digested"
+    for _ in range(4):
+        battle.fire(tank, battle_sim.TURN_START_PHASES, [])
+    assert tank.counters["hero:1"] == 4 and not tank.alive
+
+
+def test_a_swallowed_champions_effects_that_run_while_dead_stay_quiet(knowledge):
+    # The second count's condition always holds, so only the swallowed champion not being dead keeps it still.
+    sim, battle, (poisoner, medic, tank, decay, torment) = self_reviving_tank(knowledge, WHILE_DEAD_SPLIT)
+    tank.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, tank)
+    for _ in range(3):
+        battle.fire(tank, battle_sim.TURN_START_PHASES, [])
+    assert tank.counters.get("hero:4", 0) == 0 and tank.counters.get("hero:3", 0) == 0

@@ -206,6 +206,20 @@ TURN_END_PHASES = {"TurnFinished", "BeforeTurnFinished"}
 BATTLE_START_PHASES = {"BattleStarted", "RoundStarted", "AfterRoundStarted"}
 DEATH_PHASES = {"HeroDead", "AllHeroesDeathProcessed"}
 HANDLED_PHASES = HIT_PHASES | SKILL_PHASES | TURN_START_PHASES | TURN_END_PHASES | BATTLE_START_PHASES | DEATH_PHASES
+# A condition that asks whether its owner is dead (the name itself, not its negation). A kit effect with one on a turn's
+# start or end goes on once its owner is dead (works_while_dead, Battle.fire): Unbeatable Wukong counts the turns since
+# its owner died (producerIsDead); counter resets that ask it (Odin's Wisdom) run while dead too.
+OWNER_DEAD_MARK = re.compile(r"(?<![!\w])(?:producerIsDead|ownerIsDead)(?!\w)")
+DEAD_OWNER_PHASES = TURN_START_PHASES | TURN_END_PHASES
+# A hero counter a formula counts up (HeroCounterWithId(1)+1), not one it resets (HeroCounterWithId(1)*0).
+COUNTED_UP = re.compile(r"HeroCounterWithId\((\d+)\)\s*\+")
+# A revive sets off, on the champion it brings back, the passives that name a revive in their relation on this phase
+# (Unbeatable Wukong's counter reset, !producerIsDead), and the passive reviver's own passives tied to the revive effect
+# (Unbeatable Wukong's 100% Turn Meter, Skull Brood's 50%).
+REVIVE_KINDS = {"Revive", "ReviveOnDeath"}
+# The revive a ReviveOnDeath status gives its holder when it dies (Battle.die): what a revive's listeners are told.
+REVIVE_ON_DEATH = {"kind": "ReviveOnDeath", "id": None, "target": "Owner", "multiplier": None, "condition": None}
+REVIVED_PHASE = "AfterEffectProcessedOnTarget"
 # A mastery's id is its skill's id (BattleHero.ResolveSkills builds BattleSkill(hero, masteryId, SkillSource.Mastery)).
 MASTERY_IDS = range(500000, 501000)
 DEAD_TARGETS = {"AllDeadAllies", "RandomDeadAlly", "RandomRevivableAlly"}
@@ -382,6 +396,21 @@ def per_hit_destroys(skill: "Skill", damage_effect: dict[str, Any] | None, kind:
                 and "AfterDamageDealt" in (relation.get("phases") or [])):
             found.append(effect)
     return found
+
+
+def works_while_dead(effects: list[dict[str, Any]]) -> list[bool]:
+    """Which of a skill's effects go on while its owner is dead, in order: those that ask, at a turn's start or end,
+    whether their owner is dead (OWNER_DEAD_MARK), and the skill's effects on those phases whose condition reads a hero
+    counter one of the first counts up (Unbeatable Wukong's revive at HeroCounterWithId(1)==4, counted by
+    HeroCounterWithId(1)+1 under producerIsDead). Nothing else of the skill runs: Odin's Wisdom's count on every turn
+    start has no condition, so a dead Odin neither counts nor reaches its Block Damage at 9."""
+    def on_turn(e: dict[str, Any]) -> bool:
+        return bool(set((e.get("relation") or {}).get("phases") or []) & DEAD_OWNER_PHASES)
+
+    asking = [on_turn(e) and bool(OWNER_DEAD_MARK.search(e.get("condition") or "")) for e in effects]
+    counted = {n for e, asks in zip(effects, asking) if asks for n in COUNTED_UP.findall(e.get("multiplier") or "")}
+    return [asks or (on_turn(e) and bool(counted & set(HERO_COUNTER.findall(e.get("condition") or ""))))
+            for e, asks in zip(effects, asking)]
 
 
 def skill_counters(effects: list[dict[str, Any]]) -> list[str]:
@@ -666,8 +695,7 @@ class Battle:
         self.turn_owner = actor
         self.unique_applied.clear()
         for fighter in self.fighters:
-            if fighter.alive:
-                self.fire(fighter, TURN_START_PHASES, notes)
+            self.fire(fighter, TURN_START_PHASES, notes)  # the dead too: an effect may work while its owner is dead
         self.tick_statuses(actor, notes)
         if not actor.alive:
             self.log(entry, "-", notes)
@@ -685,8 +713,7 @@ class Battle:
             if skill.cooldown:
                 actor.cooldowns[skill.label] = max(skill.cooldown + self.own_cooldown_shift, 0)
         for fighter in self.fighters:
-            if fighter.alive:
-                self.fire(fighter, TURN_END_PHASES, notes)
+            self.fire(fighter, TURN_END_PHASES, notes)
         self.settle_deaths()
         self.end_turn(actor)
         self.log(entry, f"{skill.label} {skill.name}" if skill else "-", notes)
@@ -914,13 +941,22 @@ class Battle:
         one of `kinds`): masteries, champion passives, and boss passives alike. Effects a passive causes don't set off
         further passives, and a unique effect happens once per triggering skill. `as_target`: the owner didn't cause
         what set it off; `other` then caused it (the relation producer). `relation_target` is the hit's target, and
-        `bystander` marks a hit on a teammate of the owner (only BYSTANDER_MARK passives listen)."""
+        `bystander` marks a hit on a teammate of the owner (only BYSTANDER_MARK passives listen). A dead owner's passives
+        stay quiet, except on a death and, at a turn's start or end, those that work while their owner is dead
+        (while_dead, works_while_dead)."""
+        dead_owner = False
         if not owner.alive and not phases & DEATH_PHASES:
-            return
+            if not phases & DEAD_OWNER_PHASES or not self.is_dead(owner):
+                return
+            if not any(passive.get("while_dead") for passive in owner.passives):
+                return
+            dead_owner = True
         if trigger is not None and trigger.passive:
             return
         went_off: dict[int, int] = {}
         for passive in owner.passives + self.status_counters(owner):
+            if dead_owner and not passive.get("while_dead"):
+                continue
             cooldown = passive.get("blessing_cooldown")
             if cooldown and owner.passive_cooldowns.get(passive["blessing_skill_id"], 0) > 0:
                 continue
@@ -1004,6 +1040,47 @@ class Battle:
     def can_be_revived(self, fighter: Fighter) -> bool:
         """A dead fighter a revive can reach; an encounter may hold some out of reach (the Hydra's swallowed ones)."""
         return not fighter.alive
+
+    def is_dead(self, fighter: Fighter) -> bool:
+        """Dead as the game's producerIsDead and ownerIsDead read it; an encounter may hold some out of play without
+        killing them (the Hydra's swallowed ones)."""
+        return not fighter.alive
+
+    def after_revive(self, effect: dict[str, Any], context: "SkillContext", revived: list[Fighter],
+                     notes: list[str]) -> None:
+        """What a revive sets off on REVIVED_PHASE, for each champion it brought back, also when a passive or a
+        ReviveOnDeath status revived it:
+        - the revived champion's own passives that name a revive in their relation (Unbeatable Wukong's counter reset:
+          !producerIsDead, after Revive or ReviveOnDeath). Recorded fights: Sun Wukong revived himself up to 3 times in
+          one battle, each time 4 turn starts after his death, which needs the counter back at 0 after each revive;
+        - when a passive revived it, the reviver's passives tied to the revive effect (relation effect_id), on the one
+          it brought back (Unbeatable Wukong's MAX_STAMINA Turn Meter, 798044 on 798043; Skull Brood's and Reality
+          Shift's 50% Turn Meter on the revived ally). An active skill's tied effects follow it in use_skill instead,
+          except one flagged passive: use_skill skips those and nothing here fires them, so Iudex Artor's Turn Meter
+          (970032, tied to the active revive 970031) never goes off (reported in the assumptions)."""
+        def on_phase(passive: dict[str, Any]) -> bool:
+            return (REVIVED_PHASE in ((passive.get("relation") or {}).get("phases") or [])
+                    and passive["kind"] in TRIGGERED_KINDS)
+
+        reviver = context.actor
+        tied_to = effect.get("id") if context.passive else None
+        for target in revived:
+            listeners = [(target, p) for p in target.passives if on_phase(p) and p["relation"].get("effect_id") is None
+                         and set(p["relation"].get("kinds") or []) & REVIVE_KINDS]
+            if tied_to is not None:
+                listeners += [(reviver, p) for p in reviver.passives
+                              if on_phase(p) and p["relation"].get("effect_id") == tied_to]
+            for owner, passive in listeners:
+                if not self.passive_active(owner, passive):
+                    continue
+                follow = SkillContext(actor=owner, skill=Skill("P", passive.get("skill_name") or "passive", 0, 0, 0, None,
+                                                               [passive]),
+                                      chosen=target if owner is reviver else reviver, passive=True,
+                                      owner_produces=owner is reviver, related_effect=effect, relation_target=target,
+                                      relation_targets=[target])
+                allies = [f for f in self.fighters if f.side == owner.side]
+                enemies = [f for f in self.fighters if f.side != owner.side]
+                self.apply_effect(passive, follow, allies, enemies, notes)
 
     def apply_effect(self, effect: dict[str, Any], context: "SkillContext", allies: list[Fighter], enemies: list[Fighter],
                      notes: list[str]) -> None:
@@ -1105,7 +1182,8 @@ class Battle:
         elif kind == "Revive":
             revived = []
             for target in targets:
-                if not target.alive and not target.has("BlockRevive"):
+                # can_be_revived: a revive aimed at its own owner (Unbeatable Wukong) can't reach one the Hydra holds.
+                if self.can_be_revived(target) and not target.has("BlockRevive"):
                     share = self.value(effect, context, target)
                     target.alive = True
                     target.hp = max(1.0, share if share and share > 1 else target.max_hp * (share or 0.3))
@@ -1117,6 +1195,7 @@ class Battle:
             # Demon Lord's Turn Meter grew by its speed alone over each of 5 Humble Savior uses that revived no one.
             if effect.get("id") is not None:
                 context.reached[effect["id"]] = revived
+            self.after_revive(effect, context, revived, notes)
         elif kind in ("IncreaseStamina", "ReduceStamina"):
             # A steal (Thieving Jaws: half the target's Turn Meter, REL_TRG_STAMINA, then -CHANGED_STAMINA_AMOUNT to
             # its owner) gives the owner what the reduction took. A recorded Hydra fight: in each of 33 Thieving Jaws
@@ -2074,6 +2153,11 @@ class Battle:
         if revive is not None:
             target.statuses = []
             target.hp = target.max_hp * 0.3
+            # A revive as the data's relations name it (ReviveOnDeath): its listeners on the holder go off.
+            context = SkillContext(actor=revive.producer or target, skill=Skill("P", revive.name, 0, 0, 0, None,
+                                                                                [REVIVE_ON_DEATH]),
+                                   chosen=target, passive=True)
+            self.after_revive(REVIVE_ON_DEATH, context, [target], [])
             return
         target.alive = False
         target.hp = 0.0
@@ -2443,6 +2527,8 @@ class Resolver:
             "relationAppliesControlEffect": lambda: float(self.related_status in CONTROL_STATUSES),
             "aliveEnemiesCount": lambda: sum(1 for f in self.battle.fighters if f.side != owner.side and f.alive),
             "deadAlliesCount": lambda: sum(1 for f in self.battle.fighters if f.side == owner.side and not f.alive),
+            "producerIsDead": lambda: float(self.battle.is_dead(owner)),
+            "ownerIsDead": lambda: float(self.battle.is_dead(owner)),
             "targetIsBoss": lambda: float(target is not None and target.boss),
             "CALCULATED_DMG": lambda: self.damage if self.damage is not None else 0.0,
             "DEALT_DMG": lambda: self.dealt(),
@@ -2897,10 +2983,11 @@ class Simulator:
             only_one = ONLY_ONE_TEXT in (skill.get("description") or "").lower()
             bonus = 0.0 if levels is None else sum(
                 b["value"] for b in booked_bonuses(skill, skill_id, levels) if b["type"] == "EffectChance")
-            for effect in skill.get("effects") or []:
+            effects = skill.get("effects") or []
+            for effect, while_dead in zip(effects, works_while_dead(effects)):
                 if passive_skill or effect.get("passive"):
                     passives.append({**effect, **text_settings(effect, skill), "skill_name": skill.get("name"),
-                                     "only_one": only_one, "chance_bonus": bonus})
+                                     "only_one": only_one, "chance_bonus": bonus, "while_dead": while_dead})
         # A stat change that grows on the owner takes its cap from whichever skill's text names it (OWN_STAT_TEXT).
         caps = {stat.upper(): int(cap) / 100 for skill_id in champion_type.get("skill_ids") or []
                 for stats, cap in OWN_STAT_TEXT.findall((self.knowledge.skills.get(str(skill_id)) or {}).get("description") or "")
@@ -3235,6 +3322,17 @@ def assumptions(sim: Simulator) -> list[str]:
         "revive picks among the allies it can reach, as many different ones as its count (recorded Hydra fights). In "
         "one recorded Hydra fight Melga kept Glorious Return for a turn with an ally to revive and every skill ready; "
         "that wait isn't simulated.",
+        "A dead champion's passives stay quiet, except effects that ask at a turn's start or end whether their owner "
+        "is dead, and the same skill's effects on those phases that read a hero counter those count up (Unbeatable "
+        "Wukong counts the turn starts, any side's, and revives its owner at the fourth with full HP and Turn Meter; in "
+        "recorded fights all 44 of Sun Wukong's revives came 4 turn starts after his death, up to 3 in one battle). A "
+        "revive, a ReviveOnDeath status's included, sets off the revived champion's own passives that name a revive on "
+        "AfterEffectProcessedOnTarget (Unbeatable Wukong's count reset); a passive revive also sets off its owner's "
+        "passives tied to it, on the revived (Skull Brood's Turn Meter). In the Hydra a swallowed champion isn't dead "
+        "and doesn't count; a digested one counts but no revive reaches it (assumed: no recorded fight had Sun Wukong "
+        "swallowed). Unbeatable Wukong's reset when Death Hold denies a revive isn't simulated, nor are other passives "
+        "a revive sets off on the champion who revived someone else, nor an active revive's tied effect flagged "
+        "passive (Iudex Artor's Turn Meter after his revive).",
     ]
     if sim.fallback_statuses:
         notes.append("This knowledge file predates the export of status effect types, so "

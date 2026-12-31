@@ -478,6 +478,12 @@ class HydraBattle(Battle):
         champion that wasn't digested, with 2 digested ones dead beside it, twice."""
         return super().can_be_revived(fighter) and not self.held(fighter)
 
+    def is_dead(self, fighter: Fighter) -> bool:
+        """A swallowed champion isn't dead: recorded Hydra snapshots mark it devoured but not dead until its digestion
+        kills it, so a skill that counts the turns its owner is dead (Unbeatable Wukong) doesn't count them inside a head
+        (assumed; no recorded fight had it swallowed). A digested one is dead but out of a revive's reach."""
+        return super().is_dead(fighter) and not any(victim is fighter for _, victim in self.swallowed)
+
     def pick_target(self, actor: Fighter, skill: sim_core.Skill, allies: list[Fighter], enemies: list[Fighter]) -> Fighter | None:
         if "Devour" in skill.kinds():
             return self.feast_target

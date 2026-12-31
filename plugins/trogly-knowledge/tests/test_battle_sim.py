@@ -3715,3 +3715,174 @@ def test_a_revive_whose_only_other_effect_follows_another_tied_one_waits(knowled
     assert not battle.worth_using(medic, medic.skills[1])
     kill(tank)
     assert battle.worth_using(medic, medic.skills[1])
+
+
+# A skill that works while its owner is dead (Unbeatable Wukong's shape): a turn count while dead, a revive at the fourth,
+# a reset once revived, and the revive's own Turn Meter.
+SELF_REVIVE = [
+    passive("SetHeroCounter", "Producer", "HeroCounterWithId(1)+1", "producerIsDead", "AfterTurnStarted", kinds=(),
+            effect_no=8001),
+    passive("SetHeroCounter", "Producer", "HeroCounterWithId(1)*0", "!producerIsDead", "AfterEffectProcessedOnTarget",
+            kinds=("Revive", "ReviveOnDeath"), effect_no=8002),
+    passive("Revive", "Producer", "1*HP", "HeroCounterWithId(1)==4", "AfterTurnStarted", kinds=(), effect_no=8003),
+    passive("IncreaseStamina", "Producer", "MAX_STAMINA", None, "AfterEffectProcessedOnTarget", kinds=(), effect_id=8003,
+            effect_no=8004),
+]
+# A passive of another skill that counts every turn start: it has no business going on while its owner is dead.
+TURN_TALLY = passive("SetHeroCounter", "Producer", "HeroCounterWithId(2)+1", None, "AfterTurnStarted", kinds=(),
+                     effect_no=8011)
+
+
+def self_revive_battle(knowledge, effects=SELF_REVIVE):
+    knowledge.raw["skills"]["13"] = skill("Unbeatable [P]", targets=None, effects=effects)
+    knowledge.raw["skills"]["14"] = skill("Tally [P]", targets=None, effects=[TURN_TALLY])
+    poisoner = next(t for t in knowledge.raw["champion_types"] if t["type_id"] == 1)
+    poisoner["skill_ids"] = [11, 12, 13, 14]
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    battle.choose_skill = lambda actor: None  # the boss's turns only start and end
+    return sim, battle, hero, boss
+
+
+def test_a_dead_champions_skill_counts_turn_starts_and_revives_it_at_the_fourth(knowledge):
+    # Recorded fights: Sun Wukong came back at the 4th turn start after his death, any side's turn, all 44 times. The
+    # snapshots after it: full HP in 39 of 39, Turn Meter 100 in 37 (110 in 2), no buffs or debuffs in 36.
+    sim, battle, hero, boss = self_revive_battle(knowledge)
+    hero.statuses.append(battle_sim.Status("IncreaseAttack25", 2, hero, True))
+    battle.die(hero, boss)
+    for turn in range(1, 4):
+        battle.take_turn(boss)
+        assert not hero.alive and hero.counters["hero:1"] == turn
+    battle.take_turn(boss)
+    assert hero.alive and hero.hp == hero.max_hp and hero.statuses == []
+    assert hero.stamina == sim.to_turn
+
+
+def test_a_dead_champions_other_passives_stay_quiet(knowledge):
+    sim, battle, hero, boss = self_revive_battle(knowledge)
+    battle.take_turn(boss)
+    assert hero.counters["hero:2"] == 1  # alive: it counts
+    battle.die(hero, boss)
+    for _ in range(3):
+        battle.take_turn(boss)
+    assert hero.counters["hero:2"] == 1 and hero.counters["hero:1"] == 3
+
+
+def test_a_revive_resets_the_count_so_the_champion_comes_back_after_each_death(knowledge):
+    # Recorded fights: up to 3 such revives in one battle, each 4 turn starts after the death before it.
+    sim, battle, hero, boss = self_revive_battle(knowledge)
+    for _ in range(3):
+        battle.die(hero, boss)
+        for _ in range(4):
+            battle.take_turn(boss)
+        assert hero.alive and hero.counters["hero:1"] == 0
+
+
+def test_only_a_condition_that_asks_if_the_owner_is_dead_at_a_turns_start_or_end_keeps_a_skill_working():
+    def one(condition, phase="AfterTurnStarted"):
+        return [passive("SetHeroCounter", "Producer", "0", condition, phase, kinds=())]
+
+    assert battle_sim.works_while_dead(one("producerIsDead")) == [True]
+    assert battle_sim.works_while_dead(one("(HeroCounterWithId(1)==9)||ownerIsDead", "TurnFinished")) == [True]
+    assert battle_sim.works_while_dead(one("!producerIsDead")) == [False]
+    assert battle_sim.works_while_dead(one("producerIsDead", "AfterDamageDealt")) == [False]
+
+
+def test_a_reset_that_asks_if_the_owner_is_dead_runs_at_each_turns_end_while_dead(knowledge):
+    # Odin's Wisdom's shape: a count on every turn start, back to 0 at a turn's end once its owner is dead.
+    every_ninth = [
+        passive("SetHeroCounter", "Producer", "HeroCounterWithId(1)+1", None, "AfterTurnStarted", kinds=(), effect_no=8021),
+        passive("SetHeroCounter", "Producer", "HeroCounterWithId(1)*0", "(HeroCounterWithId(1)==9)||ownerIsDead",
+                "TurnFinished", kinds=(), effect_no=8022),
+    ]
+    sim, battle, hero, boss = self_revive_battle(knowledge, every_ninth)
+    battle.take_turn(boss)
+    battle.take_turn(boss)
+    assert hero.counters["hero:1"] == 2
+    battle.die(hero, boss)
+    battle.take_turn(boss)
+    assert hero.counters["hero:1"] == 0
+    assert not any("ownerIsDead" in item for item in sim.missing.get("Poisoner", set()))
+
+
+# Of a skill that works while its owner is dead, an effect with no condition (Odin's Wisdom's count on every turn
+# start) stays quiet; one whose condition reads the counter the dead-asking effect counts up runs (here always true).
+WHILE_DEAD_SPLIT = SELF_REVIVE[:1] + [
+    passive("SetHeroCounter", "Producer", "HeroCounterWithId(3)+1", None, "AfterTurnStarted", kinds=(), effect_no=8031),
+    passive("SetHeroCounter", "Producer", "HeroCounterWithId(4)+1", "HeroCounterWithId(1)>=0", "AfterTurnStarted",
+            kinds=(), effect_no=8032),
+]
+
+
+def test_only_the_effects_that_ask_or_read_the_dead_count_run_while_dead(knowledge):
+    sim, battle, hero, boss = self_revive_battle(knowledge, WHILE_DEAD_SPLIT)
+    battle.take_turn(boss)
+    assert hero.counters["hero:3"] == 1 and hero.counters["hero:4"] == 1  # alive: both count
+    battle.die(hero, boss)
+    for _ in range(3):
+        battle.take_turn(boss)
+    assert hero.counters["hero:1"] == 3 and hero.counters["hero:4"] == 4
+    assert hero.counters["hero:3"] == 1
+
+
+REVIVE_LISTENER = passive("SetHeroCounter", "Producer", "HeroCounterWithId(1)*0", "ownerIsRelatedEffectTarget",
+                          "AfterEffectProcessedOnTarget", kinds=("Revive", "ReviveOnDeath"), effect_no=8041)
+
+
+def test_a_revive_on_death_status_sets_off_the_holders_revive_listeners(knowledge):
+    knowledge.raw["skills"]["13"] = skill("Listener [P]", targets=None, effects=[REVIVE_LISTENER])
+    sim, battle, hero, boss, _ = one_battle(knowledge)
+    hero.counters["hero:1"] = 3
+    hero.statuses.append(battle_sim.Status("ReviveOnDeath", 2, hero, True))
+    battle.die(hero, boss)
+    assert hero.alive and hero.counters["hero:1"] == 0
+
+
+def test_a_passive_revives_tied_turn_meter_goes_to_the_ally_it_revived(knowledge):
+    # Skull Brood's shape: a revive at its owner's turn start, 50% Turn Meter tied to it on the revived ally.
+    knowledge.raw["skills"]["13"] = skill("Brood [P]", targets=None, effects=[
+        passive("Revive", "AllDeadAllies", "0.5*TRG_HP", "isOwnersTurn&&deadAlliesCount>0", "AfterTurnStarted",
+                kinds=(), effect_no=8051),
+        passive("IncreaseStamina", "RelationTarget", "0.5*MAX_STAMINA", None, "AfterEffectProcessedOnTarget",
+                kinds=(), effect_id=8051, effect_no=8052)])
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    battle.choose_skill = lambda actor: None
+    battle.die(tank, boss)
+    battle.take_turn(hero)
+    assert tank.alive and tank.stamina == sim.to_turn // 2
+    assert hero.stamina == 0
+
+
+def test_a_revive_listener_of_an_only_one_per_team_copy_stays_quiet(knowledge):
+    knowledge.raw["skills"]["33"] = skill("Listener [P]", targets=None, effects=[REVIVE_LISTENER],
+                                          description="If there are multiple Champions on the team with this skill, "
+                                                      "only one will activate.")
+    for type_id in (1, 3):
+        holder = next(t for t in knowledge.raw["champion_types"] if t["type_id"] == type_id)
+        holder["skill_ids"] = holder["skill_ids"] + [33]
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    revive = effect("Revive", "Target", "0.5")
+    for hero_alive, left in ((True, 5), (False, 0)):
+        hero.alive = hero_alive
+        tank.counters["hero:1"] = 5
+        tank.alive, tank.hp = False, 0.0
+        battle.apply_effect(revive, battle_sim.SkillContext(hero, hero.skills[0], tank), [hero, tank], [boss], [])
+        assert tank.alive and tank.counters["hero:1"] == left  # the copy in the earlier slot is the one that works
+
+
+def test_a_reader_of_a_counter_only_reset_while_dead_stays_quiet_while_dead(knowledge):
+    # The dead-asking effect here only resets its counter (Odin's Wisdom's 919042), so nothing reading that counter has
+    # a dead count to follow: the reader (always true here) runs only while its owner is alive.
+    reset_only = [
+        passive("SetHeroCounter", "Producer", "HeroCounterWithId(5)*0", "ownerIsDead", "TurnFinished", kinds=(),
+                effect_no=8061),
+        passive("SetHeroCounter", "Producer", "HeroCounterWithId(6)+1", "HeroCounterWithId(5)>=0", "AfterTurnStarted",
+                kinds=(), effect_no=8062),
+    ]
+    assert battle_sim.works_while_dead(reset_only) == [True, False]
+    sim, battle, hero, boss = self_revive_battle(knowledge, reset_only)
+    battle.take_turn(boss)
+    assert hero.counters["hero:6"] == 1
+    battle.die(hero, boss)
+    for _ in range(3):
+        battle.take_turn(boss)
+    assert hero.counters["hero:6"] == 1
