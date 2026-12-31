@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trogly_books  # noqa: E402
 import trogly_clan  # noqa: E402
 import trogly_journal  # noqa: E402
+import trogly_records  # noqa: E402
 import trogly_state  # noqa: E402
 from trogly_db import Ledger, with_ledger  # noqa: E402
 from trogly_state import AccountState, TroglyError  # noqa: E402
@@ -264,6 +265,30 @@ def find_battles(
     """
     return _answer(lambda: with_ledger(lambda ledger: ledger.find_battles(
         encounter or None, champion or None, result or None, since or None, limit)))
+
+
+@mcp.tool()
+def encounter_records(
+    encounter: str = "", region: str = "", champion: str = "", since: str = "", by_team: bool = False,
+    min_fights: int = trogly_records.DEFAULT_MIN_FIGHTS, limit: int = trogly_records.DEFAULT_LIMIT,
+) -> dict[str, Any]:
+    """The player's track record per encounter from recorded battles: win rate, win times, boss damage, and the
+    highest stage or difficulty cleared. Use for "how do I do on X" or "what have I cleared"; use find_battles for
+    single fights.
+
+    encounter, champion, since: as in find_battles (champion finds battles it took part in, enemies included).
+    region: part of a stage's region code or name; keeps stage encounters only. by_team adds `teams` per encounter:
+    one entry per distinct team on the player's side (slot order ignored; starting heroes only). min_fights: entries
+    with fewer wins plus losses (finished fights for bosses) carry too_few: true; don't draw conclusions from them.
+    limit: at most this many encounters, newest fought first (highest_cleared covers all of them).
+
+    win_rate is wins / (wins + losses); abandoned fights don't count. Win times cover wins only; team damage covers
+    finished (boss) fights only. highest_cleared gives the best winning stage per region and stage difficulty, the
+    highest Hydra and Chimera difficulty won or finished, and a Clan Boss fight count. Run import_battles first for
+    the latest fights, and pass on the tool's notes.
+    """
+    return _answer(lambda: with_ledger(lambda ledger: ledger.encounter_records(
+        encounter or None, region or None, champion or None, since or None, by_team, min_fights, limit)))
 
 
 @mcp.tool()

@@ -461,8 +461,8 @@ def battle_row(connection: sqlite3.Connection, battle_id: int) -> dict[str, Any]
     return battle
 
 
-def find_battles(connection: sqlite3.Connection, encounter: str | None, champion: str | None, result: str | None,
-                 since: str | None, limit: int) -> dict[str, Any]:
+def battle_filters(encounter: str | None, champion: str | None, since: str | None) -> tuple[list[str], list[Any]]:
+    """SQL clauses on `battles b` and their arguments for the encounter, champion, and since filters."""
     from trogly_db import _encounter_text
 
     clauses, args = [], []
@@ -480,11 +480,6 @@ def find_battles(connection: sqlite3.Connection, encounter: str | None, champion
         )
         escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         args += [needle, int(needle) if needle.isdigit() else -1, f"%{escaped}%"]
-    if result:
-        if result not in RESULTS:
-            raise TroglyError(f"Result must be one of: {', '.join(RESULTS)}.")
-        clauses.append("b.result = ?")
-        args.append(result)
     if since:
         try:
             moment = _parse_time(since)
@@ -492,6 +487,17 @@ def find_battles(connection: sqlite3.Connection, encounter: str | None, champion
             raise TroglyError("since must be a date like 2026-12-01 or a time like 2026-12-01T18:30:00.") from error
         clauses.append("b.started_at >= ?")
         args.append(moment.astimezone(timezone.utc).isoformat(timespec="seconds"))
+    return clauses, args
+
+
+def find_battles(connection: sqlite3.Connection, encounter: str | None, champion: str | None, result: str | None,
+                 since: str | None, limit: int) -> dict[str, Any]:
+    if result and result not in RESULTS:
+        raise TroglyError(f"Result must be one of: {', '.join(RESULTS)}.")
+    clauses, args = battle_filters(encounter, champion, since)
+    if result:
+        clauses.append("b.result = ?")
+        args.append(result)
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     limit = max(1, min(int(limit or 20), 200))
     rows = connection.execute(

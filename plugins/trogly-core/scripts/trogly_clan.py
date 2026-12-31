@@ -506,8 +506,7 @@ class _Context:
         self.hydra_slots = ((knowledge or {}).get("alliance_bosses") or {}).get("hydra_slots")
         self.stages = _stage_index(knowledge)
         self.region_areas = {s["region"]: s["area"] for s in self.stages.values()}
-        self.region_names = {r.get("code"): r.get("name") for r in (knowledge or {}).get("regions") or []
-                             if r.get("code") and r.get("name")}
+        self.region_names = _region_names(knowledge)
         self.unmapped: set[str] = set()
         self.region_slots: dict[str, int] = {}
         for stage in self.stages.values():
@@ -531,6 +530,12 @@ class _Context:
         if self._placements is None:
             self._placements = self._placements_source() if self._placements_source else {}
         return self._placements.get(battle.get("id"))
+
+
+def _region_names(knowledge: dict[str, Any] | None) -> dict[str, str]:
+    """Region code -> the region's name in the knowledge export."""
+    return {r.get("code"): r.get("name") for r in (knowledge or {}).get("regions") or []
+            if r.get("code") and r.get("name")}
 
 
 def _stage_index(knowledge: dict[str, Any] | None) -> dict[int, dict[str, Any]]:

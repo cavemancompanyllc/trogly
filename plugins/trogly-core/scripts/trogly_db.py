@@ -647,6 +647,14 @@ class Ledger:
 
         return trogly_journal.find_battles(self.connection, encounter, champion, result, since, limit)
 
+    def encounter_records(self, encounter: str | None = None, region: str | None = None, champion: str | None = None,
+                          since: str | None = None, by_team: bool = False, min_fights: int | None = None,
+                          limit: int | None = None) -> dict[str, Any]:
+        import trogly_records
+
+        return trogly_records.encounter_records(
+            self.connection, self.home, encounter, region, champion, since, by_team, min_fights, limit)
+
     def battle_stats(self, battle_id: int) -> dict[str, Any]:
         import trogly_journal
 
