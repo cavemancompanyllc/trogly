@@ -13,6 +13,7 @@ uses. Prefer them over what you remember about RAID, which may be outdated or wr
 | "What does Thor's A3 do?", "is Fayne's debuff 60%?" | `champion_kit` |
 | "Which of my champions place Decrease DEF?", "who can revive?" | `search_kits` (owned only by default) |
 | "What's in Phantom Shogun 20?", "Dragon 25 boss skills" | `find_stage` |
+| Questions the tools above don't cover: lists across many champions, skills or stages ("every Doom Tower boss by SPD", "which Legendaries have a Speed aura") | `knowledge_schema` first, then `query_knowledge` (one read-only SQL query) |
 | After a game update, or when kits for a new champion are missing | `refresh_knowledge` |
 
 ## Rules

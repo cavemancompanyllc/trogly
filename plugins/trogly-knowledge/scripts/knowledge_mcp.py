@@ -21,6 +21,7 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import doom_tower  # noqa: E402
+import knowledge_db  # noqa: E402
 import knowledge_tools  # noqa: E402
 from knowledge_tools import Knowledge, TroglyError  # noqa: E402
 
@@ -250,10 +251,40 @@ def doom_tower_status(refresh: bool = True, stuck: bool | None = None, reset_war
 
 
 @mcp.tool()
+def query_knowledge(sql: str, limit: int = 200) -> dict[str, Any]:
+    """One read-only SQL query (SQLite) over a local copy of the game's data: champions, skills and their effects,
+    buffs and debuffs, auras, regions, stages, stage enemies with stats, stage modifiers, artifact sets. For questions
+    the other tools don't answer, such as lists across many champions or stages. Call knowledge_schema first for the
+    tables, columns and example queries. Exactly one SELECT (or WITH ... SELECT); nothing can be changed. limit: rows
+    to return, 1-1000; `truncated` says when more rows matched. Stops after about 5 seconds."""
+    return _answer(lambda: knowledge_db.query_knowledge(knowledge_tools.instance_home(), sql, limit))
+
+
+@mcp.tool()
+def knowledge_schema() -> dict[str, Any]:
+    """The tables and columns query_knowledge can read, each with a one-line description, and example queries that
+    work. stage_enemies.is_boss is the stage's boss as Trogly infers it (one per boss stage); game_boss_flag is the
+    game's raw flag, set on only some boss stages."""
+    return _answer(knowledge_db.schema)
+
+
+@mcp.tool()
 def refresh_knowledge() -> dict[str, Any]:
     """Re-read champion kits and stages from the game. Needed only after a game update or when new champions are
     pulled (kits for newly owned champions); takes a few seconds with RAID open."""
-    return _answer(lambda: knowledge_tools.export_knowledge(knowledge_tools.instance_home()))
+    return _answer(lambda: refresh_with_database(knowledge_tools.instance_home()))
+
+
+def refresh_with_database(home: Path) -> dict[str, Any]:
+    """Export, then rebuild the query database. A failed rebuild never fails the export: it is reported under
+    `query_database`, and query_knowledge keeps answering from the previous database."""
+    result = knowledge_tools.export_knowledge(home)
+    try:
+        built = knowledge_db.rebuild(home / knowledge_tools.KNOWLEDGE_RELATIVE_PATH)
+        result["query_database"] = {"rebuilt": True, "seconds": built["seconds"]}
+    except Exception as error:  # noqa: BLE001 - the export succeeded; report the database problem beside it
+        result["query_database"] = {"rebuilt": False, "error": str(error)}
+    return result
 
 
 if __name__ == "__main__":
