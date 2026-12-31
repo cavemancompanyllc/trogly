@@ -13,8 +13,11 @@ description: Pick which RAID Shadow Legends clan quests to take this week for th
    - **Slots.** Weekly limit, quests already taken this week, slots left, and when the pool refreshes. If no slots are
      left, say so first and show the runners-up only as this pool's alternatives. If slots are unknown (`slots_left`
      null), say so, quote `weekly.recommended_are`, and pass on the tool's note about updating the Agent.
-   - **The set.** `recommended` is a set chosen together: lead with `set_why`, which runs serve which goals. Then each
-     pick: its text, difficulty, reward, cost class, what it costs (per resource), its `bonuses` (other clan quests,
+   - **The set.** `recommended` is a set chosen together: lead with `set_why`, which runs serve which goals, and
+     `total_battles` with `total_battles_why` (shared runs count once; when a pick's count is unknown, the total is
+     only the known part: say so). Then each pick: its text, difficulty, reward, `battles_needed` with
+     `battles_needed_why` (say "unknown" with the reason when it is null; an estimate from the journal is an
+     estimate), cost class, what it costs (per resource), its `bonuses` (other clan quests,
      dailies, events, tournaments, Clan vs Clan the same runs advance, with their dates), and the tool's reason. When
      a bonus is a tournament or event with a window, tell the player to do those runs inside it. Call the cost class
      and the bonus mapping Trogly heuristics, not game numbers. Tournament team conditions that are only in the
@@ -22,15 +25,19 @@ description: Pick which RAID Shadow Legends clan quests to take this week for th
    - **Close calls.** Two or three runners-up, and the excluded quests only when the player asks or a quest they
      named was excluded (give the tool's reason).
    - **Clan goal.** The clan's weekly progress toward its quest goal, from `weekly`.
-3. **Quote the tool's `notes`**, such as an assumed weekly limit, an older Agent, or rewards that are flat per
+3. **The player's preferences.** When `player_preferences` is not empty, quote each note's topic and its preference
+   lines (not the whole note). For each pick, say when it goes against one: use the pick's `preference_flags`, plus
+   your own reading of the note for anything the flags don't cover (`preferences_applied` says which preferences the
+   ranking already applies). Don't drop or swap a pick on your own; say what the trade-off is.
+4. **Quote the tool's `notes`**, such as an assumed weekly limit, an older Agent, or rewards that are flat per
    difficulty, each in one line.
-4. **Names and gaps.** Use the tier and place names the tool gives; don't translate Basic/Normal/Hard or region codes
+5. **Names and gaps.** Use the tier and place names the tool gives; don't translate Basic/Normal/Hard or region codes
    into other names. If `unmapped` lists dailies, events or Clan vs Clan groups, say in one line that Trogly couldn't
    match them, so they may add bonuses it didn't count.
-5. **Unknown costs stay unknown.** Where the tool reports a cost as unknown, say what is unknown and why. Never fill in
+6. **Unknown costs stay unknown.** Where the tool reports a cost as unknown, say what is unknown and why. Never fill in
    energy, keys, tokens, silver, or rank-up fodder from memory, and never upgrade "likely" or "unknown" feasibility to
    "yes".
-6. **Follow-ups.** "Can I do quest X?": find it in the answer (recommended, runners-up, others, or excluded) and
+7. **Follow-ups.** "Can I do quest X?": find it in the answer (recommended, runners-up, others, or excluded) and
    give its feasibility evidence. "Which team for it?":
    hand over to the matching skill (`team-for-stage`, `arena-team`, `clan-boss-sim`) with the quest's area and goal.
 

@@ -1,5 +1,6 @@
-"""Clan quest planner: which of this week's clan quests to take, favouring doable quests whose runs also count for
-other goals (each other, daily quests, events, tournaments, Clan vs Clan), then the fewest resources.
+"""Clan quest planner: which of this week's clan quests to take, favouring doable quests that pay the most reward per
+battle, where runs shared between picks count once and running events and tournaments on the same runs weigh in;
+then the fewest resources.
 
 Reads the Agent's quest progress (`--read-progress`: `clan_quests`, and when the Agent provides them each quest's
 `reward` and the top-level `clan` limits, plus `quests` and `events`), the account read (roster, artifacts, resources,
@@ -19,7 +20,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from trogly_journal import CHIMERA_DIFFICULTIES, HYDRA_DIFFICULTIES
 from trogly_state import (
@@ -52,6 +53,25 @@ COST_CLASSES = ("rides_on_routine_play", "extra_battles", "spends_stock", "unkno
 # materials, shop currency.
 STOCK_KINDS = ("hero", "artifact", "forge", "action")
 DIFFICULTY_ORDER = ("Basic", "Normal", "Hard")  # the clan quest difficulties in the progress read
+# Trogly heuristic, not game data: what a running event or tournament on a quest's runs is worth in battles. With n of
+# them, a quest's battles count as battles / (1 + EVENT_BATTLE_WEIGHT * n) when ranking by reward per battle, so one
+# running tournament halves them: it outweighs a few extra battles. Upcoming ones, daily quests and Clan vs Clan don't
+# count here (they still show as bonuses).
+EVENT_BATTLE_WEIGHT = 1
+WEIGHTED_SOURCES = ("event", "tournament")
+# Goal kinds that are not battles: champions, artifacts, forge, shop and sales, power-ups.
+NON_BATTLE_KINDS = ("hero", "artifact", "forge", "action", "power_up")
+NON_BATTLE_WHY = "not a battle goal; it spends stock instead (see cost)"
+ESTIMATE_PREFIX = "estimate (Trogly heuristic)"  # battles_needed_why of a count estimated from the journal
+# Within a feasibility bucket: quests with a known battle count, then non-battle quests, then unknown counts (an
+# unknown count is never treated as zero battles).
+BATTLE_COUNT_GROUPS = ("known", "not_a_battle", "unknown")
+PREFERENCE_TOPIC = "clan quests"  # ledger decision notes whose topic starts with this are the player's preferences
+PREFERENCES_APPLIED = (
+    "The ranking already favours the fewest battles (reward per battle), quests your roster covers (yes or likely "
+    "feasibility first) and runs that stack with running events and tournaments, so those preferences are applied by "
+    "default; preference_flags on each recommended pick says where it goes against one. Anything else in "
+    "player_preferences is for the answer to weigh: Trogly does not read the notes' text.")
 RARITY_BY_NAME = {name.lower(): number for number, name in RARITY_NAMES.items()}
 
 # Account resource keys as the Agent writes them in the state file (account.resources). Hydra and Chimera keys are
@@ -227,7 +247,8 @@ def load_knowledge(home: Path | None = None) -> dict[str, Any] | None:
 
 
 def load_battles(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Every recorded battle with the most turns any enemy took (the boss's turns in a boss fight)."""
+    """Every recorded battle with the most turns any enemy took (the boss's turns in a boss fight). The statuses placed
+    in each are read separately and only when a quest needs them (load_placements, passed to plan as placements)."""
     rows = connection.execute(
         "SELECT b.id, b.started_at, b.encounter, b.stage_id, b.difficulty, b.result, b.source,"
         " (SELECT MAX(h.turns_taken) FROM battle_heroes h WHERE h.battle_id = b.id"
@@ -235,6 +256,40 @@ def load_battles(connection: sqlite3.Connection) -> list[dict[str, Any]]:
         " FROM battles b ORDER BY b.started_at"
     ).fetchall()
     return [dict(row) for row in rows]
+
+
+def load_placements(connection: sqlite3.Connection) -> dict[int, dict[tuple[int, int, str], int]]:
+    """Per battle with an action log: (effect id, status id, side) -> how many times a champion on the player's team
+    landed that status, side "enemy" or "ally" for the target's team. Resisted placements (proc false) don't count."""
+    placed: dict[int, dict[tuple[int, int, str], int]] = {
+        row[0]: {} for row in connection.execute("SELECT DISTINCT battle_id FROM battle_actions")}
+    rows = connection.execute(
+        "SELECT a.battle_id, a.effect, a.status, a.extra_json, t.team = COALESCE(b.player_team, 1)"
+        " FROM battle_actions a JOIN battles b ON b.id = a.battle_id"
+        " JOIN battle_heroes p ON p.battle_id = a.battle_id AND p.hero_id = a.producer"
+        " JOIN battle_heroes t ON t.battle_id = a.battle_id AND t.hero_id = a.target"
+        " WHERE a.line = 'action' AND a.status IS NOT NULL AND p.team = COALESCE(b.player_team, 1)")
+    for battle_id, effect, status, extra_json, on_ally in rows:
+        try:
+            extra = json.loads(extra_json) if extra_json else {}
+        except ValueError:
+            extra = {}
+        if isinstance(extra, dict) and extra.get("proc") is False:
+            continue
+        key = (effect, status, "ally" if on_ally else "enemy")
+        counts = placed.setdefault(battle_id, {})
+        counts[key] = counts.get(key, 0) + 1
+    return placed
+
+
+def load_preferences(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    """The player's clan quest preferences: ledger decision notes whose topic starts with "Clan quests" (any case),
+    newest first. The plugin holds no preference text of its own."""
+    rows = connection.execute(
+        "SELECT id, topic, body, created_at FROM notes WHERE kind = 'decision' AND topic IS NOT NULL"
+        " AND substr(lower(ltrim(topic)), 1, ?) = ? ORDER BY created_at DESC, id DESC",
+        (len(PREFERENCE_TOPIC), PREFERENCE_TOPIC)).fetchall()
+    return [{"id": row[0], "topic": row[1], "body": row[2], "created_at": row[3]} for row in rows]
 
 
 # Planning
@@ -248,15 +303,19 @@ def plan(
     now: datetime | None = None,
     warnings: list[str] | None = None,
     difficulties: list[str] | None = None,
+    preferences: list[dict[str, Any]] | None = None,
+    placements: Callable[[], dict[int, dict[tuple[int, int, str], int]]] | None = None,
 ) -> dict[str, Any]:
-    """Picks this week's clan quests: a doable set whose runs also serve each other, daily quests, events,
-    tournaments, and Clan vs Clan; then ranks the rest of the pool one quest at a time."""
+    """Picks this week's clan quests: a doable set with the most reward per battle (shared runs counted once, running
+    events and tournaments weighed in); then ranks the rest of the pool one quest at a time. preferences are the
+    player's clan quest notes (load_preferences); they are returned and flagged against, never parsed. placements
+    reads the statuses placed per battle (load_placements); it is called once, and only when a quest counts them."""
     now = now or datetime.now(timezone.utc)
     pool = progress.get("clan_quests")
     if pool is None:
         raise TroglyError("This quest read has no clan quests. Update the Trogly Agent, or join a clan in game.")
     wanted = _wanted_difficulties(difficulties)
-    context = _Context(progress, state, battles, knowledge, now)
+    context = _Context(progress, state, battles, knowledge, now, placements)
     weekly = _weekly(progress)
     evaluated = [_evaluate(quest, context) for quest in pool]
     _score_rewards(evaluated)
@@ -265,6 +324,7 @@ def plan(
     eligible, excluded = _split(evaluated, weekly, account_level, wanted)
     sources = _bonus_sources(progress, context)
     _add_bonuses(eligible, sources, context)
+    _score_battles(eligible)
     eligible = _smaller_goals_first(sorted(eligible, key=_rank_key))
     picks = weekly["slots_left"] if weekly["slots_left"] is not None else ASSUMED_WEEKLY_LIMIT
     if weekly["slots_left"] == 0:
@@ -273,12 +333,22 @@ def plan(
     chosen = _choose_set(eligible, picks, context)
     chosen_ids = {id(row) for row in chosen}
     rest = [row for row in eligible if id(row) not in chosen_ids]
+    total_battles, total_battles_why = _total_battles(chosen, context)
+    recommended = [_public_row(row) for row in chosen]
+    if preferences:
+        for public, row in zip(recommended, chosen):
+            public["preference_flags"] = _preference_flags(row, chosen_ids, eligible)
     return {
         "data": _data_used(progress, state, battles, knowledge, context),
         "weekly": weekly,
         "eligible_count": len(eligible),
-        "recommended": [_public_row(row) for row in chosen],
+        "recommended": recommended,
         "set_why": _set_why(chosen, context),
+        "total_battles": total_battles,
+        "total_battles_why": total_battles_why,
+        "player_preferences": [{key: note.get(key) for key in ("id", "topic", "body", "created_at")}
+                               for note in preferences or []],
+        "preferences_applied": PREFERENCES_APPLIED if preferences else None,
         "runners_up": [_public_row(row) for row in rest[:RUNNERS_UP]],
         "others": [_compact_row(row) for row in rest[RUNNERS_UP:]],
         "excluded": [{"prototype_id": row["prototype_id"], "name": row["name"], "difficulty": row["difficulty"],
@@ -286,22 +356,28 @@ def plan(
         "ranking": (
             "recommended is a set, not the top of a list: among every combination of the best "
             f"{SET_CANDIDATES} eligible quests (single-quest order below) that fills your slots, the one with the "
-            "most doable quests (yes or likely), then the most pairs of its quests that one run surely serves (same "
-            "dungeon at the higher stage floor, same area, or the same non-battle action; quests demanding "
-            "different faction-only teams never pair, and conditional pairs, such as a faction-only team that may "
-            "not place a status or an 'in one time' battle, are shown but not counted), then the most distinct "
-            "bonuses "
-            "(open daily, weekly and advanced daily quests, events and tournaments running or starting before the "
-            "pool refreshes, running Clan vs Clan), then the lowest total cost_class, then the most reward. "
-            "runners_up and others follow the single-quest order: feasibility bucket (doable = yes or likely, then "
-            "unknown, then unlikely), then bonus_count, then cost_class (0 rides_on_routine_play, 1 extra_battles, "
-            "2 spends_stock, 3 unknown), then reward, then yes before likely, then known cost (share of your "
+            "most doable quests (yes or likely), then the fewest picks with an unknown battle count, then the fewest "
+            "picks that spend stock instead of battles (as in the single-quest order), then the most reward per set "
+            "battle (the reward of its picks with a known battle count over the set's battles; "
+            "picks that one run surely serves count their runs once, at the most any of them needs: same dungeon "
+            "at the higher stage floor, same area, or the same non-battle action; quests demanding different "
+            "faction-only teams never pair, and conditional pairs, such as a faction-only team that may not place "
+            "a status or an 'in one time' battle, are shown but not merged; each running event or tournament on a "
+            f"group's runs divides its battles by 1 + {EVENT_BATTLE_WEIGHT} per bonus), then the lowest total "
+            "cost_class, then the most reward. total_battles adds the set's battles the same way, without the "
+            "event weighting. runners_up and others follow the single-quest order: feasibility bucket (doable = yes "
+            "or likely, then unknown, then unlikely), then battle count (known battle count, then non-battle goals "
+            "that spend stock, then unknown battle count, never read as zero), then reward_per_battle (reward_value "
+            "over battles_needed, the battles divided by 1 + "
+            f"{EVENT_BATTLE_WEIGHT} for each running event or tournament on the quest's runs, so one running "
+            "tournament halves them), then cost_class (0 rides_on_routine_play, 1 extra_battles, 2 spends_stock, "
+            "3 unknown), then bonus_count, then reward, then yes before likely, then known cost (share of your "
             "stock), overlap with routine play, smaller goal and fewer unknown costs; a bigger goal of the same "
-            "kind only ever moves down, to just after its smaller sibling. cost_class and the bonus matching are "
-            "Trogly heuristics and a Trogly mapping, not game data: the tool data prices almost no quest, so "
-            "quests are ordered by what they use up and what else they count toward. reward_value adds each "
-            "reward as a share of the largest amount of it any pool quest offers (no exchange rates between "
-            "resources). others lists every other eligible quest."),
+            "kind only ever moves down, to just after its smaller sibling. The event weight, cost_class and the "
+            "bonus matching are Trogly heuristics and a Trogly mapping, not game data: the tool data prices almost "
+            "no quest, so quests are ordered by the battles they take, what they use up and what else they count "
+            "toward. reward_value adds each reward as a share of the largest amount of it any pool quest offers "
+            "(no exchange rates between resources). others lists every other eligible quest."),
         "names": NAMES_NOTE,
         "unmapped": sorted(context.unmapped),
         "notes": notes,
@@ -338,8 +414,8 @@ def _pool_notes(progress: dict[str, Any], rows: list[dict[str, Any]], now: datet
                      "Agent to rank by reward per cost.")
     flat = _flat_rewards(rows)
     if flat:
-        notes.append(f"Every quest of a difficulty pays the same ({flat}), so this plan is really the cheapest "
-                     "feasible quests, weighted by their difficulty's reward.")
+        notes.append(f"Every quest of a difficulty pays the same ({flat}), so within a difficulty the reward per "
+                     "battle comes down to how few battles a quest needs.")
     return notes
 
 
@@ -393,7 +469,9 @@ class _Context:
     """Account, journal, and knowledge facts the quest checks share."""
 
     def __init__(self, progress: dict[str, Any], state: AccountState, battles: list[dict[str, Any]],
-                 knowledge: dict[str, Any] | None, now: datetime):
+                 knowledge: dict[str, Any] | None, now: datetime, placements=None):
+        self._placements_source = placements
+        self._placements: dict[int, dict[tuple[int, int, str], int]] | None = None
         account = state.raw.get("account") or {}
         self.resources: dict[str, float] = account.get("resources") or {}
         self.shards: dict[str, int] = account.get("shards") or {}
@@ -402,7 +480,14 @@ class _Context:
         self.knowledge = knowledge
         self.types = {t["type_id"]: t for t in (knowledge or {}).get("champion_types") or []}
         self.skills: dict[str, Any] = (knowledge or {}).get("skills") or {}
-        self.status_names = set((knowledge or {}).get("status_effects") or {})
+        statuses = (knowledge or {}).get("status_effects") or {}
+        self.status_names = set(statuses)
+        # The journal's action log names statuses and effects by id; the knowledge export carries both ids.
+        self.status_by_id = {s["id"]: name for name, s in statuses.items()
+                             if isinstance(s, dict) and isinstance(s.get("id"), int)}
+        self.effect_kinds = {effect["id"]: effect.get("kind") for skill in self.skills.values()
+                             if isinstance(skill, dict) for effect in skill.get("effects") or []
+                             if isinstance(effect, dict) and isinstance(effect.get("id"), int)}
         self.hydra_slots = ((knowledge or {}).get("alliance_bosses") or {}).get("hydra_slots")
         self.stages = _stage_index(knowledge)
         self.region_areas = {s["region"]: s["area"] for s in self.stages.values()}
@@ -422,6 +507,15 @@ class _Context:
         window_start = now - timedelta(days=ROUTINE_WINDOW_DAYS)
         self.recent = [b for b in self.battles if b.get("source") == "journal" and _when(b) >= window_start]
         self.routine_areas = _routine_areas(progress)
+
+    def placed(self, battle: dict[str, Any]) -> dict[tuple[int, int, str], int] | None:
+        """The statuses the player's team landed in a battle (see load_placements); None without an action log. A
+        battle that already carries `placed` keeps it; otherwise the placements are read on first use."""
+        if "placed" in battle:
+            return battle["placed"]
+        if self._placements is None:
+            self._placements = self._placements_source() if self._placements_source else {}
+        return self._placements.get(battle.get("id"))
 
 
 def _stage_index(knowledge: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
@@ -590,13 +684,41 @@ def _split(rows: list[dict[str, Any]], weekly: dict[str, Any], account_level: An
     return eligible, excluded
 
 
+def _battle_count_group(row: dict[str, Any]) -> int:
+    needed = row["battles_needed"]
+    return BATTLE_COUNT_GROUPS.index("unknown" if needed is None else "not_a_battle" if needed == 0 else "known")
+
+
+def _running_weighted(row: dict[str, Any]) -> int:
+    """Running (not upcoming) events and tournaments the quest's runs count for."""
+    return sum(1 for b in row["bonuses"] if b["source"] in WEIGHTED_SOURCES and b.get("status") == "running")
+
+
+def _effective_battles(battles: float, running: int) -> float:
+    return battles / (1 + EVENT_BATTLE_WEIGHT * running)
+
+
+def _score_battles(rows: list[dict[str, Any]]) -> None:
+    """reward_per_battle: reward_value over the quest's battles, each running event or tournament on its runs
+    dividing the battles by 1 + EVENT_BATTLE_WEIGHT (a Trogly heuristic). None when the battle count is unknown or the
+    goal is not a battle."""
+    for row in rows:
+        row["running_events"] = _running_weighted(row)
+        needed = row["battles_needed"]
+        row["reward_per_battle"] = (round((row["reward_value"] or 0) /
+                                          _effective_battles(needed, row["running_events"]), 6)
+                                    if needed else None)
+
+
 def _rank_key(row: dict[str, Any]) -> tuple:
     value, cost = row["reward_value"], row["cost"]["marginal"]
     verdict = row["feasibility"]["verdict"]
     return (
         _feasibility_bucket(verdict),
-        -row["bonus_count"],
+        _battle_count_group(row),
+        -(row["reward_per_battle"] or 0),
         row["cost_class"],
+        -row["bonus_count"],
         -(value or 0),  # a quest without a reward sorts after every rewarded quest of its class
         -VERDICT_ORDER.index(verdict),  # within a bucket, yes before likely
         math.inf if cost is None else cost,
@@ -621,7 +743,9 @@ def _compact_row(row: dict[str, Any]) -> dict[str, Any]:
                "unknown: " + "; ".join(cost["unknown"]))
     return {"prototype_id": row["prototype_id"], "name": row["name"], "difficulty": row["difficulty"],
             "reward": row["reward"], "feasibility": row["feasibility"]["verdict"],
-            "cost_class": row["cost_class"], "cost_class_label": row["cost_class_label"],
+            "battles_needed": row["battles_needed"], "battles_needed_why": row["battles_needed_why"],
+            "reward_per_battle": row["reward_per_battle"], "cost_class": row["cost_class"],
+            "cost_class_label": row["cost_class_label"],
             "cost_class_why": row["cost_class_why"], "feasibility_evidence": row["feasibility"]["evidence"][0],
             "bonus_count": row["bonus_count"], "bonuses": [_bonus_label(b) for b in row["bonuses"]],
             "overlaps_daily_play": row["overlaps_daily_play"], "cost": summary}
@@ -629,7 +753,8 @@ def _compact_row(row: dict[str, Any]) -> dict[str, Any]:
 
 def _public_row(row: dict[str, Any]) -> dict[str, Any]:
     return {key: row[key] for key in ("prototype_id", "name", "difficulty", "required_level", "place", "goal",
-                                      "reward", "clan_reward", "reward_value", "bonus_count", "bonuses",
+                                      "reward", "clan_reward", "reward_value", "battles_needed",
+                                      "battles_needed_why", "reward_per_battle", "bonus_count", "bonuses",
                                       "cost_class", "cost_class_label", "cost_class_why", "cost", "feasibility",
                                       "overlaps_daily_play", "overlap_evidence", "reason")}
 
@@ -665,6 +790,14 @@ def _evaluate(quest: dict[str, Any], ctx: _Context) -> dict[str, Any]:
     cost = _cost(items)
     cost_class, cost_class_why = _cost_class(kind, items)
     activity = _activity(text, kind, entry, ctx)
+    if kind == "battle":
+        filters = entry.get("filters") or {}
+        battles_needed, battles_why = _battles_needed(text, entry.get("required"), filters.get("area"), ctx,
+                                                      filters.get("region"))
+    elif kind in NON_BATTLE_KINDS:
+        battles_needed, battles_why = 0, NON_BATTLE_WHY
+    else:
+        battles_needed, battles_why = None, f"Trogly can't tell what a {kind or 'goal of this kind'} goal takes"
     row = {
         "prototype_id": quest.get("prototype_id"),
         "name": text,
@@ -679,6 +812,8 @@ def _evaluate(quest: dict[str, Any], ctx: _Context) -> dict[str, Any]:
                  "filters": entry.get("filters")},
         "reward": quest.get("reward"),
         "clan_reward": quest.get("clan_reward"),
+        "battles_needed": battles_needed,
+        "battles_needed_why": battles_why,
         "cost_class": cost_class,
         "cost_class_label": COST_CLASSES[cost_class],
         "cost_class_why": cost_class_why,
@@ -748,6 +883,8 @@ def _item(resource: str, key: str | None, amount: float | None, unknown_reason: 
 def _reason(row: dict[str, Any]) -> str:
     feasibility = row["feasibility"]
     parts = [f"Feasible: {feasibility['verdict']} ({feasibility['evidence'][0]})"]
+    needed = row["battles_needed"]
+    parts.append(f"battles needed: {'unknown' if needed is None else needed} ({row['battles_needed_why']})")
     if row["overlaps_daily_play"]:
         parts.append("overlaps daily play")
     parts.append(f"cost class (Trogly heuristic): {row['cost_class_label']}, {row['cost_class_why']}")
@@ -805,7 +942,8 @@ def _score_rewards(rows: list[dict[str, Any]]) -> None:
 def _battle(text: str, entry: dict[str, Any], ctx: _Context):
     filters = entry.get("filters") or {}
     area, region = filters.get("area"), filters.get("region")
-    battles_needed = _battles_needed(text, entry.get("required"), area, ctx)
+    battles_needed, why = _battles_needed(text, entry.get("required"), area, ctx, region)
+    estimated = battles_needed is not None and why.startswith(ESTIMATE_PREFIX)
     overlap, evidence, weekly = _overlap(area, region, ctx)
     # Free only when the journal shows the player already fights there at least as often as the goal needs. An
     # unknown battle count keeps the cost unknown; the overlap still shows as a flag and a tie-break.
@@ -824,23 +962,122 @@ def _battle(text: str, entry: dict[str, Any], ctx: _Context):
                         f"{battles_needed} battles")
     elif overlap:
         item["note"] = f"about {battles_needed - weekly} more battles than you fight there in a usual week"
+    if estimated:
+        item["battles_estimated"] = True
+        estimate_note = "the battle count is a journal estimate (see battles_needed_why)"
+        item["note"] = f"{item['note']}; {estimate_note}" if item.get("note") else estimate_note
     return [item], _battle_checks(text, area, region, entry, ctx), overlap, evidence
 
 
-def _battles_needed(text: str, required: Any, area: str | None, ctx: _Context) -> int | None:
-    """Battles the goal takes when the quest text says so; None when it depends on the team or the drops."""
-    if not isinstance(required, int):
-        return None
+def _battles_needed(text: str, required: Any, area: str | None, ctx: _Context,
+                    region: str | None = None) -> tuple[int | None, str]:
+    """Battles the goal takes, with why: from the quest text, or for a goal that counts statuses placed, an estimate
+    from the journal's action log. None (with the reason) when it depends on the team, the drops, or data the tool
+    doesn't have; never a guess. A battle goal never comes out as 0 battles: 0 is kept for goals that spend stock."""
+    needed, why = _count_battles(text, required, area, region, ctx)
+    if needed is not None and needed <= 0:
+        return None, (f"the goal count ({required}) works out to {needed} battles, which can't be right for a "
+                      "battle goal")
+    return needed, why
+
+
+def _count_battles(text: str, required: Any, area: str | None, region: str | None,
+                   ctx: _Context) -> tuple[int | None, str]:
+    # "In one time": everything is placed in a single battle, whatever the count the goal names (or none).
+    if re.search(r"\bin one time\b", text, re.I):
+        if re.search(r"\bkill him\b", text, re.I):
+            return 1, "one battle: the goal is a single kill with all debuffs placed at once"
+        return 1, "one battle: the goal is met by placing them all at once in a single battle"
+    if isinstance(required, bool) or not isinstance(required, int):
+        return None, "the quest read has no goal count"
     if re.search(r"\buse \d+ heroes\b.*\bhydra\b", text, re.I):
-        return math.ceil(required / ctx.hydra_slots) if ctx.hydra_slots else None
-    # "Kill ... 10 times" counts wins; "Battle ... to get 5*+ artifacts 10 times" counts drops, so it stays unknown.
+        if not ctx.hydra_slots:
+            return None, "the Hydra team size is not in the knowledge export"
+        needed = math.ceil(required / ctx.hydra_slots)
+        return needed, f"{required} heroes at {ctx.hydra_slots} per Hydra team"
+    if re.search(r"\bto get\b.*\bartifacts?\b", text, re.I):
+        return None, "the goal counts artifact drops, and drops per battle are not in the tool data"
+    # "Kill ... 10 times" counts wins; "Battle ... to get 5*+ artifacts 10 times" counts drops (above).
     if re.match(r"(kill|complete|win)\b.*\b\d+ times\b", text, re.I):
-        return required
+        return required, f"the goal counts battles: {required} times"
     if re.search(r"\bcomplete \d+ (multi )?battles\b", text, re.I):
-        return required
+        return required, f"the goal counts battles: {required}"
     if required == 1 and re.search(r"\bsurvive\b|\bkill him\b", text, re.I):
-        return 1
-    return None
+        if re.search(r"\bkill him\b", text, re.I):
+            return 1, "one battle: the goal is met in a single battle that kills the boss"
+        return 1, "one battle: the goal is met by surviving long enough in a single battle"
+    if re.search(r"\bchallenges?\b", text, re.I):
+        return None, "the goal counts challenges, and how many one battle completes is not in the tool data"
+    estimate = _estimate_from_journal(text, required, area, region, ctx)
+    if estimate is not None:
+        return estimate
+    return None, ("the goal counts something other than battles (kills, damage, turns or effects), and the tool data "
+                  "gives no per-battle figure for it")
+
+
+def _estimate_from_journal(text: str, required: int, area: str | None, region: str | None,
+                           ctx: _Context) -> tuple[int | None, str] | None:
+    """Goals that count statuses placed ("Place 100 decrease speed debuffs on Fire golem 20+"): the required count
+    over the mean the player's team landed per journal battle there (at the quest's stage floor, normal stages).
+    Trogly heuristic: the action log's effect ids are matched to the knowledge export's skill effects, and only
+    ApplyDebuff/ApplyOrProlongDebuff (on enemies) or ApplyBuff (on allies) count. None when the goal is not of that
+    kind; (None, why) when the data can't support an estimate."""
+    if not re.match(r"(place|apply)\b", text, re.I):
+        return None
+    status = _quest_status(text, ctx)
+    if status is None:
+        return None
+    if status == "unknown":
+        return None, "the quest lists statuses the knowledge export doesn't name, so the journal can't count them"
+    label = _status_label(status)
+    if status in GENERIC_STATUSES:
+        kinds, side = GENERIC_STATUSES[status][1], "ally" if status == "any buff" else "enemy"
+    elif re.search(r"\bdebuffs?\b", text, re.I):
+        kinds, side = GENERIC_STATUSES["any debuff"][1], "enemy"
+    elif re.search(r"\bbuffs?\b", text, re.I):
+        kinds, side = GENERIC_STATUSES["any buff"][1], "ally"
+    else:
+        return None, f"the goal counts {label} placed, but doesn't say whether it is a buff or a debuff"
+    if not ctx.status_by_id or not ctx.effect_kinds:
+        return None, (f"the goal counts {label} placed, and the knowledge export has no status or effect ids to "
+                      "count them in the journal's action log")
+    floor_match = re.search(r"(\d+)\+", text) if region else None
+    floor = int(floor_match.group(1)) if floor_match else None
+    place = region or area
+    if place is None:
+        return None, f"the goal counts {label} placed, and the quest read doesn't say where"
+    where = f"{place} stage {floor}+" if floor else place
+    sample = [(b, ctx.placed(b)) for b in ctx.battles if b.get("source") == "journal"
+              and _fought_at(b, area, region, floor)]
+    sample = [(b, placed) for b, placed in sample if placed is not None]
+    if not sample:
+        return None, (f"the goal counts {label} placed, and the journal has no battle with an action log at {where} "
+                      "to count them per battle")
+    counts = [sum(n for (effect, status_id, target_side), n in placed.items()
+                  if target_side == side and ctx.effect_kinds.get(effect) in kinds
+                  and _status_fits(ctx.status_by_id.get(status_id), status)) for _, placed in sample]
+    mean = sum(counts) / len(counts)
+    battles = "battle" if len(sample) == 1 else "battles"
+    if mean == 0:
+        return None, (f"the goal counts {label} placed, and your team landed none in {len(sample)} journal {battles} "
+                      f"at {where}")
+    return math.ceil(required / mean), (f"{ESTIMATE_PREFIX}: {required} / {mean:.1f} {label} your team "
+                                        f"landed per battle, the mean of {len(sample)} journal {battles} at {where}")
+
+
+def _fought_at(battle: dict[str, Any], area: str | None, region: str | None, floor: int | None) -> bool:
+    if region:
+        return (battle.get("region") == region and battle.get("difficulty") in BASE_STAGE_DIFFICULTIES
+                and (floor is None or (battle.get("number") or 0) >= floor))
+    return area is not None and battle.get("area") == area
+
+
+def _status_fits(name: str | None, status: Status) -> bool:
+    if name is None:
+        return False
+    if isinstance(status, tuple):
+        return name in status
+    return status in GENERIC_STATUSES or name.startswith(status)
 
 
 def _battle_item(area: str | None, region: str | None, battles: int | None, ctx: _Context) -> dict[str, Any]:
@@ -1759,8 +1996,10 @@ def _bonus_label(bonus: dict[str, Any]) -> str:
 
 def _choose_set(ranked: list[dict[str, Any]], picks: int, ctx: _Context) -> list[dict[str, Any]]:
     """The combination of `picks` quests, among the best SET_CANDIDATES single picks, with the most doable quests,
-    then the most pairs one run surely serves (conditional pairs don't count), then the most distinct bonuses, then
-    the lowest total cost class, then the most reward; ties go to the better single-quest ranks."""
+    then the fewest picks with an unknown battle count, then the fewest picks that spend stock (0 battles), as in the
+    single-quest order, then the most reward per set battle (see _set_rate: shared
+    runs count once, conditional pairs don't merge, running events and tournaments weigh in), then the lowest total
+    cost class, then the most reward; ties go to the better single-quest ranks."""
     if picks <= 0 or not ranked:
         return []
     pool = ranked[:SET_CANDIDATES]
@@ -1771,11 +2010,12 @@ def _choose_set(ranked: list[dict[str, Any]], picks: int, ctx: _Context) -> list
 
     def key(combo: tuple[int, ...]) -> tuple:
         members = [pool[i] for i in combo]
-        bonuses = {(b["source"], b["id"]) for m in members for b in m["bonuses"] if b["source"] != "clan quest"}
+        groups = _groups(list(combo), lambda i, j: (min(i, j), max(i, j)) in linked)
         return (
             -sum(1 for m in members if m["feasibility"]["verdict"] in DOABLE),
-            -sum(1 for pair in combinations(combo, 2) if pair in linked),
-            -len(bonuses),
+            sum(1 for m in members if m["battles_needed"] is None),
+            sum(1 for m in members if m["battles_needed"] == 0),  # stock picks stay behind battle picks
+            -_set_rate([[pool[i] for i in group] for group in groups]),
             sum(m["cost_class"] for m in members),
             -sum(m["reward_value"] or 0 for m in members),
             combo,
@@ -1784,14 +2024,101 @@ def _choose_set(ranked: list[dict[str, Any]], picks: int, ctx: _Context) -> list
     return [pool[i] for i in min(combinations(range(len(pool)), picks), key=key)]
 
 
+def _groups(items: list[Any], shares) -> list[list[Any]]:
+    """Items in groups whose runs one battle surely serves for every member: an item joins the first group it shares
+    with every member of (shares(a, b)), else starts its own. Not transitive: a Dwarves-only and a Barbarians-only
+    quest at the same place never end up in one group through a plain quest there. Greedy, in the items' order."""
+    groups: list[list[Any]] = []
+    for item in items:
+        home = next((g for g in groups if all(shares(item, other) for other in g)), None)
+        if home is None:
+            groups.append([item])
+        else:
+            home.append(item)
+    return groups
+
+
+def _set_rate(groups: list[list[dict[str, Any]]]) -> float:
+    """Reward per set battle: the reward of the picks with a known battle count over the set's battles. A group of
+    picks one run surely serves costs the most battles any of its picks needs, divided by 1 + EVENT_BATTLE_WEIGHT for
+    each distinct running event or tournament on the group's runs. Non-battle and unknown-count picks add neither
+    reward nor battles (unknown counts are counted separately, before this)."""
+    reward, battles = 0.0, 0.0
+    for group in groups:
+        known = [m for m in group if m["battles_needed"]]
+        if not known:
+            continue
+        running = {(b["source"], b["id"]) for m in group for b in m["bonuses"]
+                   if b["source"] in WEIGHTED_SOURCES and b.get("status") == "running"}
+        reward += sum(m["reward_value"] or 0 for m in known)
+        battles += _effective_battles(max(m["battles_needed"] for m in known), len(running))
+    return reward / battles if battles else 0.0
+
+
+def _shared_groups(chosen: list[dict[str, Any]], ctx: _Context) -> list[list[dict[str, Any]]]:
+    return _groups(chosen, lambda a, b: _shares(a["activity"], b["activity"], ctx))
+
+
+def _total_battles(chosen: list[dict[str, Any]], ctx: _Context) -> tuple[int | None, str]:
+    """Battles the set takes: picks that one run surely serves count once, at the most any of them needs; non-battle
+    picks add none. When a battle pick's count is unknown, the total is the known part and the why names it."""
+    if not chosen:
+        return 0, "nothing is recommended"
+    total, parts, unknown = 0, [], []
+    for group in _shared_groups(chosen, ctx):
+        known = [m for m in group if m["battles_needed"]]
+        unknown += [m for m in group if m["battles_needed"] is None]
+        if not known:
+            continue
+        most = max(m["battles_needed"] for m in known)
+        total += most
+        names = " + ".join(f"clan {m['prototype_id']}" for m in known)
+        parts.append(f"{names} share runs, counted once: {most}" if len(known) > 1 else f"{names}: {most}")
+    stock = [m for m in chosen if m["battles_needed"] == 0]
+    if stock:
+        parts.append(", ".join(f"clan {m['prototype_id']}" for m in stock) + ": 0 (not a battle goal)")
+    why = "; ".join(parts) if parts else "no battle picks with a known count"
+    if unknown:
+        named = "; ".join(f"clan {m['prototype_id']} ({m['battles_needed_why']})" for m in unknown)
+        return total, f"known part only, the battle count is unknown for {named}. Known: {why}"
+    return total, why
+
+
+def _preference_flags(row: dict[str, Any], chosen_ids: set[int], eligible: list[dict[str, Any]]) -> list[str]:
+    """Where a recommended pick goes against the generic preferences the ranking applies (few battles, quests the
+    roster clearly covers, stacking with running events and tournaments)."""
+    flags = []
+    needed = row["battles_needed"]
+    verdict = row["feasibility"]["verdict"]
+
+    def better(other: dict[str, Any]) -> bool:
+        """A battle quest left out of the set that is at least as feasible and pays more per battle."""
+        return (id(other) not in chosen_ids and other["battles_needed"]
+                and _feasibility_bucket(other["feasibility"]["verdict"]) <= _feasibility_bucket(verdict)
+                and (other["reward_per_battle"] or 0) > (row["reward_per_battle"] or 0))
+
+    if needed is None:
+        flags.append(f"few battles: its battle count is unknown ({row['battles_needed_why']})")
+    elif needed > 1:
+        one = next((r for r in eligible if r["battles_needed"] == 1 and better(r)), None)
+        if one is not None:
+            flags.append(f"few battles: it needs {needed} battles, while clan {one['prototype_id']} '{one['name']}' "
+                         f"(not picked, feasibility {one['feasibility']['verdict']}) needs 1")
+    if verdict not in DOABLE:
+        flags.append(f"roster clearly covers it: feasibility is {verdict}, not yes or likely")
+    if needed and not row["running_events"]:  # stock picks and unknown counts get no stacking flag
+        other = next((r for r in eligible if r["running_events"] and better(r)), None)
+        if other is not None:
+            flags.append(f"stacking with running tournaments: no running event or tournament on its runs, while clan "
+                         f"{other['prototype_id']} '{other['name']}' (not picked, feasibility "
+                         f"{other['feasibility']['verdict']}) has one and pays more per battle")
+    return flags
+
+
 def _set_why(chosen: list[dict[str, Any]], ctx: _Context) -> list[str]:
     """One line per group of picks that the same runs surely serve: the runs (at the highest stage floor among them),
     then every goal they count for; then one line per pair of picks that share runs only conditionally."""
-    groups: list[list[dict[str, Any]]] = []
-    for row in chosen:
-        joined = [g for g in groups if any(_shares(row["activity"], other["activity"], ctx) for other in g)]
-        merged = [row] + [member for g in joined for member in g]
-        groups = [g for g in groups if g not in joined] + [merged]
+    groups = _shared_groups(chosen, ctx)
     order = {id(row): position for position, row in enumerate(chosen)}
     lines = []
     for group in sorted(groups, key=lambda g: min(order[id(r)] for r in g)):

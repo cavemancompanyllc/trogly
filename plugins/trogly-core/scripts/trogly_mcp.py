@@ -309,16 +309,20 @@ def record_battle(
 
 @mcp.tool()
 def clan_quest_plan(refresh: bool = True, difficulties: list[str] | None = None) -> dict[str, Any]:
-    """Which clan quests to take this week: doable quests whose runs also count toward other goals.
+    """Which clan quests to take this week: doable quests with the most reward per battle.
 
     Reads this week's clan quest pool from the running game (refresh off: the last saved read), then checks each
     quest against the account (roster, artifacts, resources, shards), the battle journal (Clan Boss, Chimera, and
-    Hydra difficulty and boss turns survived, dungeon stages won, what the player fights every week), the knowledge
-    export (stages, champion skills), and the same read's daily quests, events, tournaments, and Clan vs Clan.
-    Returns a recommended set (up to the weekly limit minus quests already taken) chosen so one run serves several
-    goals, set_why (which runs serve which goals, with event and tournament dates), runners-up, and excluded quests
-    with why. Each quest has its bonuses (what else the same actions advance), reward, cost per resource (unknown
-    amounts say why; never fill them in yourself), and feasibility with evidence. difficulties limits the picks to
+    Hydra difficulty and boss turns survived, dungeon stages won, what the player fights every week, statuses the
+    team lands per battle), the knowledge export (stages, champion skills), and the same read's daily quests, events,
+    tournaments, and Clan vs Clan. Each quest has battles_needed (null when unknown, 0 for goals that spend stock)
+    with battles_needed_why, reward_per_battle, its bonuses (what else the same actions advance), reward, cost per
+    resource (unknown amounts say why; never fill them in yourself), and feasibility with evidence. Returns a
+    recommended set (up to the weekly limit minus quests already taken) with the most reward per battle, runs shared
+    between picks counted once; set_why (which runs serve which goals, with event and tournament dates);
+    total_battles with total_battles_why; runners-up; and excluded quests with why. player_preferences lists the
+    player's ledger decision notes whose topic starts with "Clan quests" (newest first), with preferences_applied
+    and, on each recommended pick, preference_flags where it goes against one. difficulties limits the picks to
     those tiers as the quest read names them (Basic, Normal, Hard). Quote the tool's notes, such as an assumed weekly
     limit or missing rewards.
     """
@@ -330,7 +334,9 @@ def clan_quest_plan(refresh: bool = True, difficulties: list[str] | None = None)
         except Exception as error:  # a journal problem must not stop the plan; it only weakens the evidence
             warnings.append(f"Could not import new battles ({error}); using the battles already in the journal.")
         return trogly_clan.plan(progress, state, trogly_clan.load_battles(ledger.connection),
-                                trogly_clan.load_knowledge(), warnings=warnings, difficulties=difficulties)
+                                trogly_clan.load_knowledge(), warnings=warnings, difficulties=difficulties,
+                                preferences=trogly_clan.load_preferences(ledger.connection),
+                                placements=lambda: trogly_clan.load_placements(ledger.connection))
 
     return _with_state(run)
 
