@@ -486,10 +486,246 @@ def test_without_knowledge_stage_checks_are_unknown_and_noted(monkeypatch):
     assert any("No knowledge export" in note for note in result["notes"])
 
 
-def test_placing_all_at_once_caps_at_unknown(monkeypatch):
-    feasibility = verdict(monkeypatch, SPIDER_ONE_TIME, battles=[battle("stage", stage_id(SPIDER, 20))])
-    assert feasibility["verdict"] == "unknown"
-    assert any("all placed at once" in e for e in feasibility["evidence"])
+FORCE, ARENA_HIGH, BARBARIAN_CRYPT, ELF_CRYPT, EVENT_DUNGEON = 210, 211, 212, 213, 214
+
+
+def leveled_knowledge(spider_slots=TEAM_SLOTS):
+    """Enemy levels by stage. Spider: highest enemy 10 * stage, boss 100 lower (a minion outlevels it). Force Keep (a
+    second dungeon, same area): 20 * stage, the boss is the highest. A high-level non-dungeon region for contrast."""
+    data = json.loads(json.dumps(KNOWLEDGE))
+    force = region("ForceDoubleAscendDungeon", FORCE, name="Force Keep")
+    force["difficulties"]["Hard"] = [{"id": FORCE * 10000 + 8000 + n, "number": n, "champion_slots": TEAM_SLOTS,
+                                      "enemies": [{"level": 20 * n + 200}]} for n in range(1, 11)]
+    arena_high = region("HighArena", ARENA_HIGH, area="Arena")
+    crypts = [region("Fraction_Barbarians", BARBARIAN_CRYPT, area="Fractions"),
+              region("Fraction_HighElves", ELF_CRYPT, area="Fractions")]
+    event_dungeon = region("EventDungeon", EVENT_DUNGEON)
+    data["regions"] += [force, arena_high, *crypts, event_dungeon]
+    for entry in data["regions"]:
+        for stage in (entry.get("difficulties") or {}).get("None") or []:
+            n = stage["number"]
+            if entry["code"] == "SpiderCave":
+                stage["enemies"] = [{"level": 10 * n - 100, "is_boss": True}, {"level": 10 * n}]
+                stage["champion_slots"] = spider_slots
+            elif entry["code"] == "ForceDoubleAscendDungeon":
+                stage["enemies"] = [{"level": 20 * n, "is_boss": True}, {"level": 20 * n - 50}]
+            elif entry["code"] == "HighArena":
+                stage["enemies"] = [{"level": 1000}]
+            elif entry["code"].startswith("Fraction_") or entry["code"] == "EventDungeon":
+                stage["enemies"] = [{"level": 10 * n}]
+    return data
+
+
+def stage_verdict(text, battles, knowledge=None, target="SpiderCave"):
+    ctx = trogly_clan._Context(progress(), account(), list(battles), knowledge or leveled_knowledge(), NOW)
+    return trogly_clan._stage_check(text, target, ctx)
+
+
+def test_unplayed_dungeon_is_likely_from_the_strongest_win_elsewhere_in_the_area():
+    battles = [battle("stage", stage_id(FORCE, 8)), battle("stage", stage_id(FORCE, 15)),
+               battle("stage", stage_id(FORCE, 5))]
+    assert stage_verdict("Kill Spider 15+ 10 times", battles) == (
+        "likely", "Trogly heuristic, not played here: you won Force Keep stage 15 (enemy level 300); SpiderCave "
+                  "stage 15 enemies are level 150")
+
+
+def test_stage_proxy_compares_the_highest_enemy_level_not_the_boss_level():
+    # Force Keep 6: boss 120, highest 120. Spider 15: boss 50, highest 150. Boss levels would call it likely.
+    assert stage_verdict("Kill Spider 15+ 10 times", [battle("stage", stage_id(FORCE, 6))]) == (
+        "unknown", "journal: no recorded fights in SpiderCave, and no win elsewhere in Dungeon at enemy level 150 or "
+                   "higher")
+    # The won stage counts its highest enemy too: Spider 15's boss is 50, a minion 150; Force Keep 5 is level 100.
+    assert stage_verdict("Kill Force 5+ 10 times", [battle("stage", stage_id(SPIDER, 15))],
+                         target="ForceDoubleAscendDungeon") == (
+        "likely", "Trogly heuristic, not played here: you won SpiderCave stage 15 (enemy level 150); Force Keep stage 5 "
+                  "enemies are level 100")
+
+
+def test_stage_proxy_counts_only_wins_in_the_same_area():
+    battles = [battle("stage", stage_id(FORCE, 20), result="loss"), battle("stage", stage_id(ARENA_HIGH, 1))]
+    verdict_, evidence = stage_verdict("Kill Spider 15+ 10 times", battles)
+    assert verdict_ == "unknown" and "no win elsewhere in Dungeon at enemy level 150 or higher" in evidence
+
+
+def test_stage_proxy_without_a_floor_targets_the_lowest_stage():
+    assert stage_verdict("Kill Spider 10 times", [battle("stage", stage_id(FORCE, 1))]) == (
+        "likely", "Trogly heuristic, not played here: you won Force Keep stage 1 (enemy level 20); SpiderCave stage 1 "
+                  "enemies are level 10")
+
+
+def test_stage_proxy_is_skipped_when_the_region_has_any_fight():
+    battles = [battle("stage", stage_id(SPIDER, 15), result="loss"), battle("stage", stage_id(FORCE, 20))]
+    assert stage_verdict("Kill Spider 15+ 10 times", battles) == ("unknown", "journal: no recorded wins in SpiderCave")
+
+
+def test_stage_proxy_without_enemy_levels_stays_unknown():
+    verdict_, evidence = stage_verdict("Kill Spider 15+ 10 times", [battle("stage", stage_id(FIRE, 25))], KNOWLEDGE)
+    assert verdict_ == "unknown" and "has no enemy levels" in evidence
+
+
+def test_stage_proxy_names_a_floor_stage_missing_from_the_export():
+    verdict_, evidence = stage_verdict("Kill Spider 30+ 10 times", [battle("stage", stage_id(FORCE, 25))])
+    assert verdict_ == "unknown" and "the knowledge export has no stage 30 of it" in evidence
+
+
+def test_stage_proxy_only_compares_dungeons_not_faction_crypts():
+    barbarians_won = [battle("stage", stage_id(BARBARIAN_CRYPT, 25))]  # level 250 against the elves' 50
+    assert stage_verdict("Kill High Elves 5+ 10 times", barbarians_won, target="Fraction_HighElves") == (
+        "unknown", "journal: no recorded fights in Fraction_HighElves; Trogly only compares dungeon stages with wins "
+                   "elsewhere")
+
+
+def test_stage_proxy_skips_special_rule_dungeons_both_ways():
+    event_won = [battle("stage", stage_id(EVENT_DUNGEON, 25))]  # level 250 against Spider 15's 150, same area
+    verdict_, evidence = stage_verdict("Kill Spider 15+ 10 times", event_won)
+    assert verdict_ == "unknown" and "no win elsewhere in Dungeon at enemy level 150 or higher" in evidence
+    force_won = [battle("stage", stage_id(FORCE, 25))]  # level 500 against the event dungeon's 50
+    assert stage_verdict("Kill 5+ 10 times", force_won, target="EventDungeon") == (
+        "unknown", "journal: no recorded fights in EventDungeon; Trogly only compares dungeon stages with wins "
+                   "elsewhere")
+
+
+def test_stage_proxy_win_on_a_harder_difficulty_is_labelled():
+    hard_win = [battle("stage", FORCE * 10000 + 8000 + 3), battle("stage", stage_id(FORCE, 9))]  # 260 beats 180
+    assert stage_verdict("Kill Spider 15+ 10 times", hard_win)[1].startswith(
+        "Trogly heuristic, not played here: you won Force Keep stage 3 on Hard (enemy level 260);")
+
+
+SPIDER_ONE_TIME_TEXT = "Place 10 debuffs in one time on Spider 15+ and kill him"
+ANY_DEBUFF = (30012, 171, "enemy")  # the ApplyDebuff effect and DecreaseSpeed30 of knowledge_with_ids, on an enemy
+
+
+def one_time(battles=(), roster=None, text=SPIDER_ONE_TIME_TEXT, knowledge="ids"):
+    data = knowledge_with_ids() if knowledge == "ids" else knowledge
+    ctx = trogly_clan._Context(progress(), account(roster if roster is not None else []), list(battles), data, NOW)
+    return trogly_clan._one_time_check(text, None, "SpiderCave", ctx)
+
+
+def foods(count, stars=6, level=60, start=0):
+    return [champion(start + i, 300, 2, stars, level=level) for i in range(count)]
+
+
+def test_one_time_journal_battle_with_enough_placements_is_likely():
+    assert one_time([placed_battle(stage_id(SPIDER, 15), {ANY_DEBUFF: 10})]) == (
+        "likely", "journal: placed 10 any debuff (needs 10) in one battle at SpiderCave stage 15; whether they were "
+                  "all on at once isn't recorded")
+
+
+@pytest.mark.parametrize("number, count, result, side", [
+    (15, 9, "win", "enemy"),  # too few
+    (14, 50, "win", "enemy"),  # below the stage floor
+    (16, 50, "loss", "enemy"),  # the quest says to kill him
+    (16, 50, "win", "ally"),  # placed on allies
+], ids=["too_few", "below_floor", "lost", "ally_side"])
+def test_one_time_journal_evidence_needs_count_floor_win_and_enemy_side(number, count, result, side):
+    journal = [{**placed_battle(stage_id(SPIDER, number), {(*ANY_DEBUFF[:2], side): count}), "result": result}]
+    verdict_, evidence = one_time(journal)
+    assert verdict_ == "unknown" and evidence.startswith("roster, not play:")
+
+
+def test_one_time_journal_evidence_wins_over_roster():
+    verdict_, evidence = one_time([placed_battle(stage_id(SPIDER, 20), {ANY_DEBUFF: 12})], roster=foods(5))
+    assert verdict_ == "likely" and evidence.startswith("journal: placed 12 any debuff (needs 10)")
+
+
+def test_one_time_roster_team_of_built_champions_places_enough():
+    # Food's skill places Poison5 and DecreaseSpeed30: 2 debuffs per use. A sixth built Food has no slot.
+    assert one_time(roster=foods(6)) == (
+        "likely", "roster, not play: one use of each skill of " + ", ".join(["Food (6* L60)"] * 5) +
+                  " places 10 any debuff (needs 10 at once); cooldowns, resists and durations aren't checked")
+
+
+def test_one_time_roster_fills_missing_slots_down_to_five_stars_level_fifty():
+    filled = one_time(roster=foods(4) + foods(1, stars=5, level=50, start=10))
+    assert filled[0] == "likely" and "Food (5* L50) places 10 any debuff" in filled[1]
+    too_weak = one_time(roster=foods(4) + foods(1, stars=4, start=10) + foods(1, stars=5, level=49, start=20))
+    assert too_weak[0] == "unknown" and "places 8 any debuff (needs 10 at once)" in too_weak[1]
+
+
+def test_one_time_roster_team_size_comes_from_the_region():
+    verdict_, evidence = one_time(roster=foods(5), knowledge=leveled_ids_knowledge(spider_slots=3))
+    assert verdict_ == "unknown" and "places 6 any debuff (needs 10 at once)" in evidence
+
+
+def test_one_time_roster_counts_only_the_quests_kind_and_status():
+    walls = [champion(i, 200, 5, 6) for i in range(5)]  # two buffs each, no debuffs
+    assert "places 0 any debuff" in one_time(roster=walls)[1]
+    specific = one_time(roster=foods(5), text="Place 4 decrease speed debuffs in one time on Spider 15+ and kill him")
+    assert specific[0] == "likely" and "places 5 DecreaseSpeed (needs 4 at once)" in specific[1]
+
+
+def test_one_time_without_knowledge_is_unknown():
+    assert one_time(roster=foods(5), knowledge=None)[0] == "unknown"
+
+
+@pytest.mark.parametrize("text", [
+    "Place 10 DecreaseAccuracy50 debuffs in one time on Spider 15+ and kill him",
+    "On Spider 15+ place 10 debuffs in one time and kill him",
+    "Place 10 Poison in one time on Spider 15+ and kill him",
+    "Place 10 debuffs (mark, timebomb or DecreaseAccuracy50) in one time on Spider 15+",
+])
+def test_one_time_count_is_the_number_after_the_verb(text):
+    assert trogly_clan._one_time_count(text) == 10
+
+
+def test_one_time_count_falls_back_to_the_number_before_debuffs():
+    assert trogly_clan._one_time_count("In one time 7 debuffs on Spider 15+") == 7
+
+
+def test_one_time_without_a_count_or_a_buff_word_is_unknown():
+    no_count = one_time(roster=foods(5), text="Place debuffs in one time on Spider 15+ and kill him")
+    assert no_count == ("unknown", "the goal needs them all placed at once, and Trogly can't read how many or which "
+                                   "statuses from the quest text")
+    no_kind = one_time(roster=foods(5), text="Place 10 burn in one time on Spider 15+ and kill him")
+    assert no_kind == ("unknown", "the goal needs them all placed at once, but doesn't say whether they are buffs or "
+                                  "debuffs")
+
+
+def test_one_time_team_size_defaults_without_region_slots():
+    # No champion_slots for Spider: DEFAULT_TEAM_SLOTS (5) Foods of 6 place 10, not 12.
+    verdict_, evidence = one_time(roster=foods(6), knowledge=leveled_ids_knowledge(spider_slots=None))
+    assert verdict_ == "likely" and "places 10 any debuff" in evidence
+
+
+def test_one_time_hydra_team_takes_the_hydra_slots():
+    ctx = trogly_clan._Context(progress(), account(foods(6)), [], knowledge_with_ids(), NOW)  # hydra_slots 6
+    verdict_, evidence = trogly_clan._one_time_check("Place 12 debuffs in one time in hydra battle", "Hydra", None, ctx)
+    assert verdict_ == "likely" and "places 12 any debuff (needs 12 at once)" in evidence
+
+
+def test_one_time_journal_names_the_best_qualifying_battle():
+    journal = [placed_battle(stage_id(SPIDER, 15), {ANY_DEBUFF: 11}), placed_battle(stage_id(SPIDER, 18),
+                                                                                    {ANY_DEBUFF: 14}),
+               placed_battle(stage_id(SPIDER, 16), {ANY_DEBUFF: 12})]
+    assert one_time(journal)[1].startswith("journal: placed 14 any debuff (needs 10) in one battle at SpiderCave "
+                                           "stage 18;")
+
+
+def test_one_time_without_a_kill_accepts_a_lost_battle():
+    lost = [{**placed_battle(stage_id(SPIDER, 15), {ANY_DEBUFF: 10}), "result": "loss"}]
+    verdict_, evidence = one_time(lost, text="Place 10 debuffs in one time on Spider 15+")
+    assert verdict_ == "likely" and evidence.startswith("journal: placed 10 any debuff")
+
+
+def leveled_ids_knowledge(spider_slots=TEAM_SLOTS):
+    data = leveled_knowledge(spider_slots)
+    ids = knowledge_with_ids()
+    data["skills"], data["status_effects"] = ids["skills"], ids["status_effects"]
+    return data
+
+
+def test_spider_one_time_quest_combines_the_new_checks(monkeypatch):
+    won = [battle("stage", stage_id(SPIDER, 20))]
+    weak = verdict(monkeypatch, SPIDER_ONE_TIME, battles=won)
+    assert weak["verdict"] == "unknown" and any("(needs 10 at once)" in e for e in weak["evidence"])
+    strong = verdict(monkeypatch, SPIDER_ONE_TIME, battles=won, state=account(foods(5)), knowledge=knowledge_with_ids())
+    assert strong["verdict"] == "likely"
+    assert any(e.startswith("roster, not play: one use of each skill") for e in strong["evidence"])
+    unplayed = verdict(monkeypatch, SPIDER_ONE_TIME, battles=[battle("stage", stage_id(FORCE, 15))],
+                       state=account(foods(5)), knowledge=leveled_ids_knowledge())
+    assert unplayed["verdict"] == "likely"
+    assert any(e.startswith("Trogly heuristic, not played here: you won Force Keep stage 15") for e in
+               unplayed["evidence"])
 
 
 # Feasibility from the roster

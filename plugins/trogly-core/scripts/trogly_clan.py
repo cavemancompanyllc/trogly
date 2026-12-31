@@ -186,6 +186,21 @@ GENERIC_STATUSES = {
 # The game's quest text misspells some difficulties ("Nigtmare").
 DIFFICULTY_SPELLING = {"nigtmare": "nightmare", "ultranigtmare": "ultra_nightmare", "ultranightmare": "ultra_nightmare"}
 RARITY_PATTERN = "Common|Uncommon|Rare|Epic|Legendary|Mythical"
+# "In one time" quests (place N statuses at once). Trogly heuristics, not game data: the roster check builds a team
+# from champions at BUILT_STARS and BUILT_LEVEL, filling missing slots with the next highest stars and level down to
+# FALLBACK_STARS and FALLBACK_LEVEL, and DEFAULT_TEAM_SLOTS is the team size when the export gives none for the place.
+BUILT_STARS = 6
+BUILT_LEVEL = 60
+FALLBACK_STARS = 5
+FALLBACK_LEVEL = 50
+DEFAULT_TEAM_SLOTS = 5
+# Trogly heuristic, not game data: the knowledge areas whose regions share an enemy-level ladder, so a win in one
+# region stands in for an unplayed region of the same area. Faction Wars ("Fractions") is left out: each crypt needs
+# its own faction's team, so a win in one says nothing about another.
+STAGE_PROXY_AREAS = ("Dungeon",)
+# Trogly heuristic: dungeon-area regions with special rules whose enemy levels aren't comparable to the shared
+# ladder. A win there never stands in for another region, and a quest there gets no stand-in either.
+STAGE_PROXY_EXCLUDED_REGIONS = ("EventDungeon", "ChampionJourney")
 
 
 # Loading
@@ -526,9 +541,16 @@ def _stage_index(knowledge: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
             for stage in stages or []:
                 index[stage["id"]] = {"region": region.get("code"), "area": region.get("area"),
                                       "stage_difficulty": difficulty, "number": stage.get("number"),
-                                      "slots": stage.get("champion_slots"), "boss_level": _boss_level(stage)}
+                                      "slots": stage.get("champion_slots"), "boss_level": _boss_level(stage),
+                                      "max_enemy_level": _max_enemy_level(stage)}
     _name_clan_boss_tiers(index)
     return index
+
+
+def _max_enemy_level(stage: dict[str, Any]) -> int | None:
+    """The highest level of any enemy on the stage, boss or not; None when the export gives no levels."""
+    levels = [e.get("level") for e in stage.get("enemies") or [] if isinstance(e.get("level"), (int, float))]
+    return max(levels) if levels else None
 
 
 def _boss_level(stage: dict[str, Any]) -> int | None:
@@ -1030,14 +1052,10 @@ def _estimate_from_journal(text: str, required: int, area: str | None, region: s
     if status == "unknown":
         return None, "the quest lists statuses the knowledge export doesn't name, so the journal can't count them"
     label = _status_label(status)
-    if status in GENERIC_STATUSES:
-        kinds, side = GENERIC_STATUSES[status][1], "ally" if status == "any buff" else "enemy"
-    elif re.search(r"\bdebuffs?\b", text, re.I):
-        kinds, side = GENERIC_STATUSES["any debuff"][1], "enemy"
-    elif re.search(r"\bbuffs?\b", text, re.I):
-        kinds, side = GENERIC_STATUSES["any buff"][1], "ally"
-    else:
+    placing = _placing(status, text)
+    if placing is None:
         return None, f"the goal counts {label} placed, but doesn't say whether it is a buff or a debuff"
+    kinds, side = placing
     if not ctx.status_by_id or not ctx.effect_kinds:
         return None, (f"the goal counts {label} placed, and the knowledge export has no status or effect ids to "
                       "count them in the journal's action log")
@@ -1053,9 +1071,7 @@ def _estimate_from_journal(text: str, required: int, area: str | None, region: s
     if not sample:
         return None, (f"the goal counts {label} placed, and the journal has no battle with an action log at {where} "
                       "to count them per battle")
-    counts = [sum(n for (effect, status_id, target_side), n in placed.items()
-                  if target_side == side and ctx.effect_kinds.get(effect) in kinds
-                  and _status_fits(ctx.status_by_id.get(status_id), status)) for _, placed in sample]
+    counts = [_placed_count(placed, status, kinds, side, ctx) for _, placed in sample]
     mean = sum(counts) / len(counts)
     battles = "battle" if len(sample) == 1 else "battles"
     if mean == 0:
@@ -1063,6 +1079,26 @@ def _estimate_from_journal(text: str, required: int, area: str | None, region: s
                       f"at {where}")
     return math.ceil(required / mean), (f"{ESTIMATE_PREFIX}: {required} / {mean:.1f} {label} your team "
                                         f"landed per battle, the mean of {len(sample)} journal {battles} at {where}")
+
+
+def _placing(status: Status, text: str) -> tuple[tuple[str, ...], str] | None:
+    """The effect kinds that place the quest's status and the side they land on (enemy for debuffs, ally for buffs);
+    None when the quest doesn't say whether it is a buff or a debuff."""
+    if status in GENERIC_STATUSES:
+        return GENERIC_STATUSES[status][1], "ally" if status == "any buff" else "enemy"
+    if re.search(r"\bdebuffs?\b", text, re.I):
+        return GENERIC_STATUSES["any debuff"][1], "enemy"
+    if re.search(r"\bbuffs?\b", text, re.I):
+        return GENERIC_STATUSES["any buff"][1], "ally"
+    return None
+
+
+def _placed_count(placed: dict[tuple[int, int, str], int], status: Status, kinds: tuple[str, ...], side: str,
+                  ctx: _Context) -> int:
+    """How many of the quest's status the player's team landed in one battle (see load_placements)."""
+    return sum(n for (effect, status_id, target_side), n in placed.items()
+               if target_side == side and ctx.effect_kinds.get(effect) in kinds
+               and _status_fits(ctx.status_by_id.get(status_id), status))
 
 
 def _fought_at(battle: dict[str, Any], area: str | None, region: str | None, floor: int | None) -> bool:
@@ -1135,8 +1171,7 @@ def _battle_checks(text: str, area: str | None, region: str | None, entry: dict[
     if faction:
         checks.append(_faction_team_check(faction, region, ctx))
     if re.search(r"\bin one time\b", text, re.I):
-        checks.append(("unknown", "the goal needs them all placed at once; the journal doesn't record that, and "
-                                  "whether a team can do it depends on its skills"))
+        checks.append(_one_time_check(text, area, region, ctx))
     status = _status_check(text, ctx)
     if status:
         checks.append(status)
@@ -1258,6 +1293,8 @@ def _stage_check(text: str, region: str, ctx: _Context) -> tuple[str, str]:
     minimum_match = re.search(r"(\d+)\+", text)
     minimum = int(minimum_match.group(1)) if minimum_match else None
     fought = [b for b in ctx.battles if b.get("region") == region]
+    if not fought:
+        return _stage_proxy_check(region, minimum, ctx)
     wins = [b for b in fought if b.get("result") == "win"]
     base = [b["number"] for b in wins if b.get("difficulty") in BASE_STAGE_DIFFICULTIES and b.get("number")]
     harder = [b for b in wins if b.get("difficulty") not in BASE_STAGE_DIFFICULTIES]
@@ -1274,6 +1311,151 @@ def _stage_check(text: str, region: str, ctx: _Context) -> tuple[str, str]:
     if base:
         return "unlikely", f"journal: best {region} win is stage {max(base)}, needs {minimum}+"
     return "unknown", f"journal: no recorded wins in {region}"
+
+
+def _region_label(region: str, ctx: _Context) -> str:
+    return ctx.region_names.get(region) or region
+
+
+def _stage_proxy_check(region: str, minimum: int | None, ctx: _Context) -> tuple[str, str]:
+    """A region the journal has no fights in at all. Trogly heuristic, not game data: the regions of one knowledge
+    area (the dungeons) share an enemy-level ladder, so a win elsewhere in the area against enemies at least as high
+    as the target stage's highest-level enemy makes the stage likely. The target is the quest's floor stage (its N+),
+    else the region's lowest stage, at base difficulty. Never "yes": the region was not played."""
+    label = _region_label(region, ctx)
+    base = [s for s in ctx.stages.values()
+            if s["region"] == region and s["stage_difficulty"] in BASE_STAGE_DIFFICULTIES
+            and isinstance(s.get("number"), int)]
+    if minimum is not None:
+        target = [s for s in base if s["number"] == minimum]
+    else:
+        lowest = min((s["number"] for s in base), default=None)
+        target = [s for s in base if s["number"] == lowest]
+    area = ctx.region_areas.get(region)
+    if area not in STAGE_PROXY_AREAS or region in STAGE_PROXY_EXCLUDED_REGIONS:
+        return "unknown", (f"journal: no recorded fights in {label}; Trogly only compares dungeon stages with wins "
+                           "elsewhere")
+    if not target:
+        stage = f"stage {minimum}" if minimum is not None else "any stage"
+        return "unknown", (f"journal: no recorded fights in {label}, and the knowledge export has no {stage} of it at "
+                           "normal difficulty to compare with your wins elsewhere")
+    levels = [s["max_enemy_level"] for s in target if s.get("max_enemy_level") is not None]
+    if not levels:
+        return "unknown", (f"journal: no recorded fights in {label}, and the knowledge export has no enemy levels for "
+                           "its stage to compare with your wins elsewhere")
+    level = max(levels)
+    number = target[0]["number"]
+    proxies = []
+    for b in ctx.battles:
+        if (b.get("result") != "win" or not b.get("region") or b["region"] == region
+                or b["region"] in STAGE_PROXY_EXCLUDED_REGIONS):
+            continue
+        stage = ctx.stages.get(b.get("stage_id")) if isinstance(b.get("stage_id"), int) else None
+        if stage and stage["area"] == area and (stage.get("max_enemy_level") or 0) >= level:
+            proxies.append((stage["max_enemy_level"], b))
+    if not proxies:
+        return "unknown", (f"journal: no recorded fights in {label}, and no win elsewhere in {area} at enemy level "
+                           f"{level} or higher")
+    best_level, best = max(proxies, key=lambda p: (p[0], p[1].get("number") or 0))
+    harder = "" if best.get("difficulty") in BASE_STAGE_DIFFICULTIES else f" on {best.get('difficulty')}"
+    return "likely", (f"Trogly heuristic, not played here: you won {_region_label(best['region'], ctx)} stage "
+                      f"{best.get('number')}{harder} (enemy level {best_level}); {label} stage {number} enemies are "
+                      f"level {level}")
+
+
+def _one_time_check(text: str, area: str | None, region: str | None, ctx: _Context) -> tuple[str, str]:
+    """"Place N debuffs in one time": N of the quest's status on at once in one battle. Journal evidence first (a
+    battle at the place where the team landed N or more, a win when the quest says to kill), else the roster: what
+    one use of each skill of the best team places. Both are Trogly heuristics, so never more than "likely": the
+    journal doesn't record whether the statuses were on at the same time, and the roster sum ignores cooldowns,
+    resists and durations."""
+    needed = _one_time_count(text)
+    status = _quest_status(text, ctx)
+    if ctx.knowledge is None:
+        return "unknown", ("the goal needs them all placed at once, and there is no knowledge export to read champion "
+                           "skills")
+    if needed is None or status in (None, "unknown"):
+        return "unknown", ("the goal needs them all placed at once, and Trogly can't read how many or which statuses "
+                           "from the quest text")
+    placing = _placing(status, text)
+    if placing is None:
+        return "unknown", "the goal needs them all placed at once, but doesn't say whether they are buffs or debuffs"
+    kinds, side = placing
+    label = _status_label(status)
+    journal = _one_time_journal(text, area, region, status, kinds, side, needed, ctx)
+    if journal is not None:
+        best, count = journal
+        place = (f"{_region_label(region, ctx)} stage {best.get('number')}" if region else area)
+        return "likely", (f"journal: placed {count} {label} (needs {needed}) in one battle at {place}; whether they "
+                          "were all on at once isn't recorded")
+    team = _one_time_team(status, kinds, area, region, ctx)
+    total = sum(n for _, n in team)
+    names = ", ".join(f"{c.get('name')} ({c.get('stars')}* L{c.get('level')})" for c, _ in team) or "no champions"
+    evidence = (f"roster, not play: one use of each skill of {names} places {total} {label} (needs {needed} at "
+                "once); cooldowns, resists and durations aren't checked")
+    return ("likely" if team and total >= needed else "unknown"), evidence
+
+
+def _one_time_count(text: str) -> int | None:
+    """How many statuses an "in one time" quest asks for: the number right after "place" or "apply", else the
+    number before "debuffs" or "buffs"."""
+    match = (re.search(r"\b(?:place|apply)\s+(\d+)\b", text, re.I)
+             or re.search(r"(\d+)\D*?\b(?:de)?buffs?\b", text, re.I))
+    return int(match.group(1)) if match else None
+
+
+def _one_time_journal(text: str, area: str | None, region: str | None, status: Status, kinds: tuple[str, ...],
+                      side: str, needed: int, ctx: _Context) -> tuple[dict[str, Any], int] | None:
+    """The journal battle at the quest's place (stage floor and up, base difficulty; a win when the quest says to
+    kill) where the team landed the most of the status, if that is at least the quest's count."""
+    floor_match = re.search(r"(\d+)\+", text) if region else None
+    floor = int(floor_match.group(1)) if floor_match else None
+    kill = re.search(r"\bkill him\b", text, re.I) is not None
+    best: tuple[dict[str, Any], int] | None = None
+    for b in ctx.battles:
+        if b.get("source") != "journal" or not _fought_at(b, area, region, floor):
+            continue
+        if kill and b.get("result") != "win":
+            continue
+        placed = ctx.placed(b)
+        if placed is None:
+            continue
+        count = _placed_count(placed, status, kinds, side, ctx)
+        if count >= needed and (best is None or count > best[1]):
+            best = (b, count)
+    return best
+
+
+def _one_time_team(status: Status, kinds: tuple[str, ...], area: str | None, region: str | None,
+                   ctx: _Context) -> list[tuple[dict[str, Any], int]]:
+    """The team that places the most of the status with one use of each skill: the team size of the place (the Hydra
+    team size for Hydra, the region's slots, else DEFAULT_TEAM_SLOTS) from the built champions, missing slots filled
+    with the next highest stars and level down to FALLBACK_STARS and FALLBACK_LEVEL."""
+    hydra = ctx.hydra_slots if area == "Hydra" and isinstance(ctx.hydra_slots, int) else None
+    slots = hydra or ctx.region_slots.get(region or "") or DEFAULT_TEAM_SLOTS
+    ranked = sorted(ctx.champions, key=lambda c: (-(c.get("stars") or 0), -(c.get("level") or 0), c.get("name") or ""))
+    built = [c for c in ranked if (c.get("stars") or 0) >= BUILT_STARS and (c.get("level") or 0) >= BUILT_LEVEL]
+    pool = built
+    if len(built) < slots:
+        taken = {id(c) for c in built}
+        fill = [c for c in ranked if id(c) not in taken
+                and (c.get("stars") or 0) >= FALLBACK_STARS and (c.get("level") or 0) >= FALLBACK_LEVEL]
+        pool = built + fill[:slots - len(built)]
+    counted = [(c, _one_use_count(c, status, kinds, ctx)) for c in pool]
+    counted.sort(key=lambda pair: -pair[1])
+    return counted[:slots]
+
+
+def _one_use_count(champion: dict[str, Any], status: Status, kinds: tuple[str, ...], ctx: _Context) -> int:
+    """Statuses of the quest's kind one use of each of the champion's skills places: each status in an effect of the
+    placing kinds counts once; a specific or listed status counts only matching names."""
+    count = 0
+    for skill_id in (ctx.types.get(champion.get("type_id")) or {}).get("skill_ids") or []:
+        for effect in (ctx.skills.get(str(skill_id)) or {}).get("effects") or []:
+            if effect.get("kind") not in kinds:
+                continue
+            count += sum(1 for s in effect.get("statuses") or [] if _status_fits(str(s.get("name", "")), status))
+    return count
 
 
 Status = str | tuple[str, ...]
