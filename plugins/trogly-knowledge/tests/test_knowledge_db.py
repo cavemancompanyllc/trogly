@@ -436,18 +436,89 @@ def test_a_worker_holding_its_pipe_open_through_a_child_still_returns(db, spawne
             os.kill(int(child_pid.read_text()), 9)  # the child this test started
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the reader thread is cancelled through a Windows thread handle")
+def test_the_cancelled_reader_is_reached_through_its_own_handle_which_is_then_closed(db, monkeypatch, tmp_path):
+    # The handle is opened by the reader thread itself (so its id can't be reused by another thread before the
+    # cancel), the cancel goes to that handle, and the handle is closed once the thread has been joined.
+    events = []
+    real_open, real_cancel, real_close = (knowledge_db._open_own_thread_handle, knowledge_db._cancel_blocked_read,
+                                          knowledge_db._close_thread_handle)
+
+    def open_handle():
+        handle = real_open()
+        events.append(("open", threading.current_thread().name, handle))
+        return handle
+
+    monkeypatch.setattr(knowledge_db, "_open_own_thread_handle", open_handle)
+    monkeypatch.setattr(knowledge_db, "_cancel_blocked_read",
+                        lambda handle: (events.append(("cancel", handle)), real_cancel(handle)))
+    monkeypatch.setattr(knowledge_db, "_close_thread_handle",
+                        lambda handle: (events.append(("close", handle)), real_close(handle)))
+    child_pid = tmp_path / "child.pid"
+    holder = ("import subprocess, sys, time\n"
+              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+              f"open({str(child_pid)!r}, 'w').write(str(child.pid))\n"
+              "time.sleep(60)\n")
+    monkeypatch.setattr(knowledge_db, "_worker_command", lambda: [sys.executable, "-I", "-c", holder])
+    try:
+        with pytest.raises(TroglyError, match="ran longer than 1 seconds"):
+            run(db, "SELECT 1", timeout_seconds=1.0)
+    finally:
+        if child_pid.exists():
+            os.kill(int(child_pid.read_text()), 9)  # the child this test started
+    [opened, cancelled, closed] = events
+    assert opened[0] == "open" and opened[1] == "knowledge-query-worker-io" and opened[2]
+    assert cancelled == ("cancel", opened[2])
+    assert closed == ("close", opened[2])
+
+
+def test_the_reader_thread_handle_is_closed_after_a_normal_query(db, monkeypatch):
+    opened, closed = [], []
+    real_open, real_close = knowledge_db._open_own_thread_handle, knowledge_db._close_thread_handle
+    monkeypatch.setattr(knowledge_db, "_open_own_thread_handle",
+                        lambda: opened.append(real_open()) or opened[-1])
+    monkeypatch.setattr(knowledge_db, "_close_thread_handle", lambda handle: (closed.append(handle), real_close(handle)))
+    run(db, "SELECT 1")
+    assert closed == opened == [opened[0]]
+    assert (opened[0] is not None) == (os.name == "nt")
+
+
+def test_a_reader_thread_that_starts_after_the_close_opens_no_handle(db, monkeypatch):
+    # A reader stalled past every join must not open a handle that nothing would close.
+    closed_event, opened, finished = threading.Event(), [], threading.Event()
+    real_close = knowledge_db._close_thread_handle
+
+    class StalledThread(threading.Thread):
+        def run(self):
+            closed_event.wait(10)
+            try:
+                super().run()
+            finally:
+                finished.set()
+
+    monkeypatch.setattr(knowledge_db.threading, "Thread", StalledThread)
+    monkeypatch.setattr(knowledge_db, "PIPE_JOIN_SECONDS", 0.1)
+    monkeypatch.setattr(knowledge_db, "_open_own_thread_handle", lambda: opened.append(1) or 1)
+    monkeypatch.setattr(knowledge_db, "_close_thread_handle",
+                        lambda handle: (real_close(handle), closed_event.set()))
+    with pytest.raises(TroglyError, match="ran longer than"):
+        run(db, "SELECT 1", timeout_seconds=0.2)
+    assert finished.wait(10)
+    assert opened == []
+
+
 def test_answer_cap_counts_json_escapes(db):
     # A control character is one byte in SQLite and six as JSON (\u0001).
     sql = ("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 10) "
-           "SELECT printf('%.*c', 10000, char(1)) FROM n")
+           "SELECT printf('%.*c', 4000, char(1)) FROM n")
     result = run(db, sql, limit=50)
     assert "size cap after 1 rows" in result["truncated_reason"]
     assert len(json.dumps(result["rows"], ensure_ascii=False).encode("utf-8")) <= knowledge_db.MAX_RESPONSE_BYTES
 
 
 def test_column_names_alone_past_the_answer_cap_are_refused(db):
-    # 15000 control characters in a quoted name: 90 KB once JSON-escaped, before any row.
-    with pytest.raises(TroglyError, match="column names alone pass the 90 KB answer cap"):
+    # 15000 control characters in a quoted name: 90 KB once JSON-escaped, past the 36 KB cap, before any row.
+    with pytest.raises(TroglyError, match="column names alone pass the 36 KB answer cap"):
         run(db, 'SELECT 1 AS "' + "\x01" * 15000 + '"')
 
 
@@ -460,11 +531,11 @@ def test_more_than_100_result_columns_are_refused(db):
 
 def test_blob_bytes_count_toward_the_answer_cap(db):
     sql = ("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20) "
-           "SELECT zeroblob(20000) FROM n")
+           "SELECT zeroblob(8000) FROM n")
     result = run(db, sql, limit=50)
     assert result["truncated"] is True
     assert "size cap after 4 rows" in result["truncated_reason"]
-    assert result["rows"][0] == ["<blob 20000 bytes>"]
+    assert result["rows"][0] == ["<blob 8000 bytes>"]
 
 
 def test_printf_past_the_length_limit_gives_null_not_a_huge_string(db):
@@ -474,10 +545,10 @@ def test_printf_past_the_length_limit_gives_null_not_a_huge_string(db):
 
 def test_answer_size_is_capped_and_says_why(db):
     sql = ("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 10) "
-           "SELECT printf('%.*c', 20000, 'x') FROM n")
+           "SELECT printf('%.*c', 8000, 'x') FROM n")
     result = run(db, sql, limit=50)
     assert result["truncated"] is True
-    assert "the answer reached the 90 KB size cap after 4 rows; narrow the query" in result["truncated_reason"]
+    assert "the answer reached the 36 KB size cap after 4 rows; narrow the query" in result["truncated_reason"]
     assert result["row_count"] == 4
     answer = json.dumps({key: value for key, value in result.items()}, ensure_ascii=False, indent=2)
     assert len(answer.encode("utf-8")) <= knowledge_db.MAX_RESPONSE_BYTES + 1000

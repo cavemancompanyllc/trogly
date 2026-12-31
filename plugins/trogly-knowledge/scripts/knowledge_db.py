@@ -552,21 +552,40 @@ def _worker_command() -> list[str]:
     return [sys.executable, "-I", str(WORKER_PATH)]
 
 
-def _cancel_blocked_read(thread: threading.Thread) -> None:
-    """Cancel the pipe read a thread is blocked in (Windows: CancelSynchronousIo), so it can close the pipe and end.
-    Elsewhere the daemon thread is left to end when the pipe's last writer closes it; the query returns either way."""
-    if os.name != "nt" or thread.native_id is None:
+def _open_own_thread_handle() -> int | None:
+    """Open a handle to the calling thread (Windows only), for `_cancel_blocked_read`. Opened by the thread itself, so
+    it is known to be alive, and while the handle is open Windows cannot give its id to another thread."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes  # Windows only
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenThread.restype = ctypes.c_void_p
+        kernel32.GetCurrentThreadId.restype = ctypes.c_ulong
+        # THREAD_TERMINATE, which CancelSynchronousIo needs
+        return kernel32.OpenThread(0x0001, False, kernel32.GetCurrentThreadId()) or None
+    except Exception:  # the cancel is best-effort; the query must still run
+        return None
+
+
+def _cancel_blocked_read(handle: int | None) -> None:
+    """Cancel the pipe read the thread behind `handle` is blocked in (Windows: CancelSynchronousIo), so it can close
+    the pipe and end. Elsewhere the daemon thread is left to end when the pipe's last writer closes it; the query
+    returns either way."""
+    if handle is None:
         return
     import ctypes  # Windows only, and only on this rare path
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenThread.restype = ctypes.c_void_p
-    handle = kernel32.OpenThread(0x0001, False, thread.native_id)  # THREAD_TERMINATE, which CancelSynchronousIo needs
-    if handle:
-        try:
-            kernel32.CancelSynchronousIo(ctypes.c_void_p(handle))
-        finally:
-            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    ctypes.WinDLL("kernel32", use_last_error=True).CancelSynchronousIo(ctypes.c_void_p(handle))
+
+
+def _close_thread_handle(handle: int | None) -> None:
+    if handle is None:
+        return
+    import ctypes  # Windows only
+
+    ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(ctypes.c_void_p(handle))
 
 
 def _run_worker(request: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
@@ -586,11 +605,18 @@ def _run_worker(request: dict[str, Any], timeout_seconds: float) -> dict[str, An
         raise TroglyError(f"The query process couldn't start: {error}") from error
     output = bytearray()
     overflow = threading.Event()
+    # The reader thread's own handle, for _cancel_blocked_read: talk() opens it, the finally below closes it. Under the
+    # lock, so a reader that starts after the close (a stalled thread) sees `closed` and opens none.
+    handle_lock = threading.Lock()
+    reader: dict[str, Any] = {"handle": None, "closed": False}
 
     def talk() -> None:
         # This thread owns both pipes and closes them when it ends: closing a pipe from another thread while a read
         # on it is blocked would wait for that read.
         try:
+            with handle_lock:
+                if not reader["closed"]:
+                    reader["handle"] = _open_own_thread_handle()
             try:
                 process.stdin.write(payload)
                 process.stdin.close()
@@ -621,14 +647,21 @@ def _run_worker(request: dict[str, Any], timeout_seconds: float) -> dict[str, An
         talker.join(max(0.0, started + timeout_seconds + KILL_GRACE_SECONDS - time.monotonic()))
         timed_out = talker.is_alive()
     finally:
-        if timed_out:  # also when this thread was interrupted: never leave the worker running
-            process.kill()
-        process.wait()
-        if talker.ident is not None:
-            talker.join(PIPE_JOIN_SECONDS)
-            if talker.is_alive():  # another process still holds the worker's stdout
-                _cancel_blocked_read(talker)
+        try:
+            if timed_out:  # also when this thread was interrupted: never leave the worker running
+                process.kill()
+            process.wait()
+            if talker.ident is not None:
                 talker.join(PIPE_JOIN_SECONDS)
+                if talker.is_alive():  # another process still holds the worker's stdout
+                    with handle_lock:
+                        _cancel_blocked_read(reader["handle"])
+                    talker.join(PIPE_JOIN_SECONDS)
+        finally:  # also when a second interrupt lands in the waits above
+            with handle_lock:
+                reader["closed"] = True
+                handle, reader["handle"] = reader["handle"], None
+            _close_thread_handle(handle)
     if timed_out:
         raise TroglyError(f"The query ran longer than {timeout_seconds:g} seconds and was stopped. Narrow it down "
                           "(WHERE, LIMIT) or avoid string functions on very long values.")
@@ -697,7 +730,7 @@ def schema() -> dict[str, Any]:
         "notes": [
             "One read-only SELECT (or WITH ... SELECT) per query; at most 1000 rows, 100 columns, 1 MB per value, "
             "LIKE/GLOB patterns of 500 bytes; 5 seconds.",
-            "An answer carries at most about 90 KB of JSON; past that `truncated` is true and truncated_reason says "
+            "An answer carries at most about 36 KB of JSON; past that `truncated` is true and truncated_reason says "
             "so. Select only the columns you need and filter with WHERE.",
             "Booleans are 0/1. Fractions are 0.16 = 16%. JSON columns end in _json; use json_extract / json_each.",
             "stage_enemies.is_boss is the inferred boss (one per boss stage); game_boss_flag is the game's raw flag.",

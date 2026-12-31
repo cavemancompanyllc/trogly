@@ -39,9 +39,11 @@ MAX_COLUMNS = 100
 MAX_LIKE_PATTERN_BYTES = 500
 # The most answer one query carries, counted as JSON the way the MCP server sends it: each value JSON-encoded (control
 # characters become \u0001, six bytes), plus the indentation and separators around each cell and row. Claude Code cuts
-# an MCP answer off at 25,000 tokens by default (MAX_MCP_OUTPUT_TOKENS), about 90 KB of this JSON, so the cap stays
-# under that and the model sees `truncated_reason` instead of an answer cut off mid-row.
-MAX_RESPONSE_BYTES = 90_000
+# an MCP answer off at 25,000 tokens by default (MAX_MCP_OUTPUT_TOKENS). Measured on real exports, this JSON runs about
+# 2.1-2.2 bytes per token, so 36 KB is about 17,000 tokens; random hex, the densest measured (1.55), is about 23,000.
+# Real data stays under the limit and the model sees `truncated_reason` instead of an answer cut off mid-row; text
+# built to tokenize worse than hex can still pass it.
+MAX_RESPONSE_BYTES = 36_000
 CELL_OVERHEAD_BYTES = 8
 ROW_OVERHEAD_BYTES = 12
 SMALL_BLOB_BYTES = 32
