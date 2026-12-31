@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import battle_sim  # noqa: E402
 import hydra_sim  # noqa: E402
 from knowledge_tools import Knowledge  # noqa: E402
-from test_battle_sim import KNOWLEDGE, STATE, champion_type, effect, skill  # noqa: E402
+from test_battle_sim import KNOWLEDGE, STATE, champion_type, effect, glorious_return, skill  # noqa: E402
 
 HEAD_STATS = {"health": 60_000, "attack": 500, "defence": 300, "speed": 90, "resistance": 50, "accuracy": 50,
               "critical_chance": 0.0, "critical_damage": 0.5}
@@ -265,6 +265,40 @@ def test_later_hunger_counters_skip_the_champion_spat_out_last(knowledge):
     assert picks == {"Poisoner", "Tank"}
     poisoner.alive = tank.alive = False
     assert battle.hunger_victim(place, first=False) is medic  # nobody else left: the one spat out goes back in
+
+
+def test_a_revive_passes_over_a_digested_champion_and_waits_while_only_digested_ones_are_dead(knowledge):
+    knowledge.raw["skills"]["22"] = glorious_return(count=2)
+    sim, battle, (poisoner, medic, tank, decay, torment) = devour_battle(knowledge)
+    tank.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, tank)
+    for _ in range(3):
+        battle.end_turn(decay)
+    assert not tank.alive and battle.held(tank)
+    revive = medic.skills[1]
+    assert not battle.worth_using(medic, revive)  # the only dead champion is digested
+    poisoner.alive, poisoner.hp = False, 0.0
+    assert battle.worth_using(medic, revive)
+    one = {**revive.effects[0], "count": 1}
+    context = battle_sim.SkillContext(medic, revive, None)
+    for seed in range(20):
+        battle.rng.seed(seed)
+        assert battle.effect_targets(one, context, [poisoner, medic, tank], [decay, torment]) == [poisoner]
+        assert battle.effect_targets(revive.effects[0], context, [poisoner, medic, tank], [decay, torment]) == [poisoner]
+
+
+def test_a_revive_of_a_chosen_dead_ally_passes_over_a_digested_one_in_an_earlier_slot(knowledge):
+    knowledge.raw["skills"]["22"] = skill("Raise", 3, [effect("Revive", "Target", "0.5*TRG_HP")], targets="DeadAllies")
+    sim, battle, (poisoner, medic, tank, decay, torment) = devour_battle(knowledge)
+    poisoner.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, poisoner)
+    for _ in range(3):
+        battle.end_turn(decay)
+    assert battle.held(poisoner) and not poisoner.alive
+    tank.alive, tank.hp = False, 0.0
+    battle.use_skill(medic, medic.skills[1], notes := [])
+    assert tank.alive and not poisoner.alive
+    assert [note for note in notes if note.startswith("revives")] == ["revives Tank"]
 
 
 def test_a_hydra_battle_with_devour_reports_swallows(knowledge):

@@ -3611,3 +3611,107 @@ def test_formulas_read_a_relation_targets_cocoon(knowledge):
     boss.statuses.append(battle_sim.Status("Cocoon", 2, boss, True, 3000.0))
     assert resolver.call("RelationTargetHasEffectOfKind", ["Cocoon_KindId"]) == 1
     assert resolver.value("RelationTargetCocoonValue") == pytest.approx(3000)
+
+
+def test_a_name_glued_to_a_number_counts_for_nothing():
+    # Second Wind's shield: "DEALT_DMG>=0.1TRG_B_HP" reads as DEALT_DMG>=0.1, so any hit that takes HP passes.
+    condition = "DEALT_DMG>=0.1TRG_B_HP"
+    assert formula.run(condition, Values(DEALT_DMG=52, TRG_B_HP=16000)) == 1
+    assert formula.run(condition, Values(DEALT_DMG=0, TRG_B_HP=16000)) == 0
+    assert formula.names_in(condition) == {"DEALT_DMG"}
+
+
+@pytest.mark.parametrize("text", ["1e-5", "1E5*ATK", "0x10", "2*0XfF", "1e5HP", "0xFFG"])
+def test_an_exponent_or_hex_number_cant_be_read(text):
+    with pytest.raises(formula.FormulaError):
+        formula.parse(text)
+
+
+# Revives
+
+
+def glorious_return(count=2):
+    """Revives `count` random allies; the Turn Meter and the Shield go only to those it revived (relation effect_id)."""
+    return skill("Glorious Return", 5, [
+        {**effect("Revive", "RandomRevivableAlly", "0.2*TRG_HP", count=count), "id": 221},
+        {**effect("IncreaseStamina", "RelationTarget", "0.2*MAX_STAMINA"), "id": 222,
+         "relation": {"effect_id": 221, "kinds": [], "phases": ["AfterEffectProcessedOnTarget"]}},
+        {**effect("ApplyBuff", "RelationTarget", "0.3*TRG_HP", statuses=[("Shield", 2)]), "id": 223,
+         "relation": {"effect_id": 221, "kinds": [], "phases": ["AfterEffectAppliedOnTarget"]}},
+    ], targets="DeadAllies")
+
+
+def revive_battle(knowledge, count=2):
+    knowledge.raw["skills"]["22"] = glorious_return(count)
+    sim = battle_sim.Simulator(knowledge, STATE)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    fighters = sim.fresh_copy(sim.team_fighters([{"champion": name} for name in ("Poisoner", "Medic", "Tank")])
+                              + [sim.boss_fighter(stage, None)])
+    return sim, battle_sim.Battle(sim, fighters, 1, record=False), fighters
+
+
+def kill(*fighters):
+    for fighter in fighters:
+        fighter.alive, fighter.hp = False, 0.0
+
+
+def test_a_revive_whose_other_effects_follow_the_revived_waits_for_a_dead_ally(knowledge):
+    sim, battle, (poisoner, medic, tank, boss) = revive_battle(knowledge)
+    revive = medic.skills[1]
+    medic.turns_taken = 1  # choose_skill runs inside the Medic's own turn
+    assert not battle.worth_using(medic, revive) and battle.choose_skill(medic).name == "Tap"
+    kill(tank)
+    assert battle.worth_using(medic, revive) and battle.choose_skill(medic).name == "Glorious Return"
+
+
+def test_a_random_revive_with_a_count_brings_back_that_many_different_allies(knowledge):
+    sim, battle, (poisoner, medic, tank, boss) = revive_battle(knowledge)
+    kill(poisoner, tank)
+    battle.use_skill(medic, medic.skills[1], [])
+    assert poisoner.alive and tank.alive
+    assert poisoner.hp == pytest.approx(0.2 * poisoner.max_hp) and tank.hp == pytest.approx(0.2 * tank.max_hp)
+    assert all(any(s.name == "Shield" for s in f.statuses) and f.stamina > 0 for f in (poisoner, tank))
+    sim, battle, (poisoner, medic, tank, boss) = revive_battle(knowledge)
+    kill(tank)
+    battle.use_skill(medic, medic.skills[1], notes := [])  # 2 to revive, 1 dead: that one
+    assert tank.alive and [note for note in notes if note.startswith("revives")] == ["revives Tank"]
+
+
+def revive_with(knowledge, *others):
+    """The Medic's A2: a revive of all dead allies (id 301) with `others` beside it."""
+    knowledge.raw["skills"]["22"] = skill("Revive Plus", 4, [
+        {**effect("Revive", "AllDeadAllies", "0.5*TRG_HP"), "id": 301}, *others], targets="AliveAllies")
+    sim = battle_sim.Simulator(knowledge, STATE)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    fighters = sim.fresh_copy(sim.team_fighters([{"champion": name} for name in ("Poisoner", "Medic", "Tank")])
+                              + [sim.boss_fighter(stage, None)])
+    return battle_sim.Battle(sim, fighters, 1, record=False), fighters
+
+
+TIED_TURN_METER = {**effect("IncreaseStamina", "RelationTarget", "0.5*MAX_STAMINA"), "id": 302,
+                   "relation": {"effect_id": 301, "kinds": [], "phases": ["AfterEffectProcessedOnTarget"]}}
+
+
+def test_a_revive_that_grants_its_user_an_extra_turn_is_used_with_no_one_dead(knowledge):
+    # Lifestream: its Extra Turn names the revive in its relation but goes to the user, when no one was revived.
+    extra_turn = {**effect("ExtraTurn", "Producer", condition="revivedAlliesCount==0"), "id": 303,
+                  "relation": {"effect_id": 301, "kinds": [], "phases": ["AfterEffectProcessed"]}}
+    battle, (poisoner, medic, tank, boss) = revive_with(knowledge, TIED_TURN_METER, extra_turn)
+    assert battle.worth_using(medic, medic.skills[1])
+
+
+def test_a_revive_that_also_heals_every_ally_is_used_with_no_one_dead(knowledge):
+    # Its Turn Meter goes only to the revived, but its heal reaches every ally: used on cooldown, as before.
+    heal = {**effect("Heal", "AllAllies", "0.2*TRG_HP"), "id": 304}
+    battle, (poisoner, medic, tank, boss) = revive_with(knowledge, TIED_TURN_METER, heal)
+    assert battle.worth_using(medic, medic.skills[1])
+
+
+def test_a_revive_whose_only_other_effect_follows_another_tied_one_waits(knowledge):
+    # A chain: a buff on whoever the revived-only Turn Meter reached is tied to the revive too.
+    chained = {**effect("ApplyBuff", "RelationTarget", statuses=[("Shield", 2)]), "id": 305,
+               "relation": {"effect_id": 302, "kinds": [], "phases": ["AfterEffectProcessedOnTarget"]}}
+    battle, (poisoner, medic, tank, boss) = revive_with(knowledge, TIED_TURN_METER, chained)
+    assert not battle.worth_using(medic, medic.skills[1])
+    kill(tank)
+    assert battle.worth_using(medic, medic.skills[1])

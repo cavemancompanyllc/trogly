@@ -209,6 +209,7 @@ HANDLED_PHASES = HIT_PHASES | SKILL_PHASES | TURN_START_PHASES | TURN_END_PHASES
 # A mastery's id is its skill's id (BattleHero.ResolveSkills builds BattleSkill(hero, masteryId, SkillSource.Mastery)).
 MASTERY_IDS = range(500000, 501000)
 DEAD_TARGETS = {"AllDeadAllies", "RandomDeadAlly", "RandomRevivableAlly"}
+RELATION_TARGETS = {"RelationTarget", "RelationTargetDuplicates"}
 AOE_TARGETS = {"AllEnemies", "AllHeroes"}
 # A RandomEnemy hit count above any wave's size means "every enemy once, in random order", not repeat hits: the game
 # data uses 10, 15 and 20 only on skills whose text says so (Brutal Battering, Timeslip, Fulminous Ricochet), and
@@ -776,8 +777,14 @@ class Battle:
         """The auto-battle sense the simulator applies: skip a skill whose only job would do nothing right now."""
         kinds = skill.kinds() - {"ActionForVisualization"}
         allies = [f for f in self.fighters if f.side == actor.side]
-        if "Revive" in kinds and kinds <= {"Revive", "Heal", "ApplyBuff", "RemoveDebuff"}:
-            if all(f.alive for f in allies):
+        if "Revive" in kinds and (kinds <= {"Revive", "Heal", "ApplyBuff", "RemoveDebuff"} or only_reaches_the_revived(skill)):
+            # A revive with nothing else to do waits: its only other kinds heal, buff or cleanse, or every other effect
+            # lands only on the allies it brings back (Glorious Return's Turn Meter and Shield; only_reaches_the_revived).
+            # Recorded fights, revives of that second shape: with the revive ready and no ally dead, Melga (Glorious
+            # Return) used another skill on all 95 such turns and Galapo (You've Much To Learn) on all 15; with an ally
+            # to revive they used it on 14 of 16. In a recorded Hydra fight Melga also kept it while the only dead ally
+            # was digested.
+            if not any(self.can_be_revived(f) for f in allies):
                 return False
         if kinds and kinds <= {"Heal", "ApplyBuff"} and any(e["kind"] == "Heal" for e in skill.effects):
             buff_names = [s["name"] for e in skill.effects for s in e.get("statuses") or []]
@@ -990,9 +997,13 @@ class Battle:
                 return min(pool, key=lambda a: (a.hp / a.max_hp, a.slot))
             return min(pool, key=lambda a: (a.stamina, a.slot))
         if skill.targets and "Dead" in skill.targets:
-            dead = [a for a in allies if not a.alive]
+            dead = [a for a in allies if self.can_be_revived(a)]
             return dead[0] if dead else None
         return actor
+
+    def can_be_revived(self, fighter: Fighter) -> bool:
+        """A dead fighter a revive can reach; an encounter may hold some out of reach (the Hydra's swallowed ones)."""
+        return not fighter.alive
 
     def apply_effect(self, effect: dict[str, Any], context: "SkillContext", allies: list[Fighter], enemies: list[Fighter],
                      notes: list[str]) -> None:
@@ -1586,8 +1597,17 @@ class Battle:
             most = max((e.count_of(True) for e in alive_enemies), default=0)
             group = [self.rng.choice([e for e in alive_enemies if e.count_of(True) == most])] if alive_enemies else []
         elif target in DEAD_TARGETS:
-            dead = [a for a in allies if not a.alive]
-            group = dead if target == "AllDeadAllies" else ([self.rng.choice(dead)] if dead else [])
+            # Picked among the dead a revive can reach (can_be_revived), so a random pick never lands on one out of
+            # reach while another waits. A count above 1 is that many different allies: Glorious Return (count 2,
+            # "Revives 2 random allies") brought back 2 at once in 3 recorded fights, and 1 when only 1 could be.
+            dead = [a for a in allies if self.can_be_revived(a)]
+            count = int(effect.get("count") or 1)
+            if target == "AllDeadAllies":
+                group = dead
+            elif count > 1:
+                group = self.rng.sample(dead, min(count, len(dead)))
+            else:
+                group = [self.rng.choice(dead)] if dead else []
         elif target == "EnemyWithHighestStamina":
             group = [max(alive_enemies, key=lambda e: (e.stamina, -e.slot))] if alive_enemies else []
         elif target == "EnemyWithLowestStamina":
@@ -2279,6 +2299,27 @@ def before_hit_order(effects: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ordered += [e for e in early if hit_before(e, effects) is effect]
         ordered.append(effect)
     return ordered
+
+
+def only_reaches_the_revived(skill: Skill) -> bool:
+    """Whether every effect of the skill but its revives lands only on the allies a revive brought back: aimed at
+    RelationTarget (or RelationTargetDuplicates) with its relation naming a revive, or an effect so tied (Glorious
+    Return's Turn Meter and Shield). An effect on its producer or on all allies (Lifestream's Extra Turn and buffs, Rise
+    From Ash's Extra Turn) is not tied, even when its relation names the revive."""
+    tied_ids = {e["id"] for e in skill.effects if e["kind"] == "Revive" and e.get("id") is not None}
+    tied: list[dict[str, Any]] = []
+    grown = True
+    while grown:
+        grown = False
+        for e in skill.effects:
+            if e["kind"] == "Revive" or any(e is t for t in tied):
+                continue
+            if e.get("target") in RELATION_TARGETS and (e.get("relation") or {}).get("effect_id") in tied_ids:
+                tied.append(e)
+                if e.get("id") is not None:
+                    tied_ids.add(e["id"])
+                grown = True
+    return all(e["kind"] in ("Revive", "ActionForVisualization") or any(e is t for t in tied) for e in skill.effects)
 
 
 def default_priority(skills: list[Skill]) -> list[str]:
@@ -3185,6 +3226,15 @@ def assumptions(sim: Simulator) -> list[str]:
         "a removal's chance is rolled for each target, as a status's is (assumed). Duration "
         "changes (Lasting Gifts, Master Hexer) roll their chance for each buff or debuff their owner places, except "
         "those their condition leaves out; a moved or stolen status keeps its turns (assumed).",
+        "A revive skill waits until an ally it can revive is dead (in the Hydra, not a swallowed or digested one) when "
+        "its other effects are all heals, buffs or debuff removals, or all land only on the allies it brings back "
+        "(Glorious Return's Turn Meter and Shield). A revive skill with any other effect is used on cooldown (Humble "
+        "Savior's attack; Lifestream's and Rise From Ash's Extra Turn for their user). Back With A Bang's text also "
+        "activates Timit the Fool's Kegs of Dread when Timit is on the team and alive; the knowledge file's effects "
+        "lack that branch, so it isn't simulated and the skill waits for a dead ally like the others. A random "
+        "revive picks among the allies it can reach, as many different ones as its count (recorded Hydra fights). In "
+        "one recorded Hydra fight Melga kept Glorious Return for a turn with an ally to revive and every skill ready; "
+        "that wait isn't simulated.",
     ]
     if sim.fallback_statuses:
         notes.append("This knowledge file predates the export of status effect types, so "

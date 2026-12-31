@@ -13,7 +13,15 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, Protocol
 
-TOKEN = re.compile(r"\s*(?:(\d+\.\d*|\.\d+|\d+)|([A-Za-z_][A-Za-z_0-9]*)|(&&|\|\||==|!=|>=|<=|[-+*/()<>!,]))")
+# A name written straight after a number, with no operator ("0.1TRG_B_HP"), is read as part of the number and counts
+# for nothing: the number alone. Second Wind's shield ("DEALT_DMG>=0.1TRG_B_HP", the only such formula in the game data)
+# followed 94 of the 95 hits that took HP from its owner in 5 recorded fights, as little as 52 HP, though a tenth of its
+# base HP is over 1,600; it followed none of the 69 hits a Shield took whole. A glued part that starts like an exponent
+# (e or E, then a digit or a sign: "1e-5", "1E5", "1e5HP") or a hex number (x or X: "0x10", "0xFFG") is not a name:
+# the formula can't be read (GLUED_NUMBER, matched right after the number).
+TOKEN = re.compile(r"\s*(?:(\d+\.\d*|\.\d+|\d+)(?P<glued>[A-Za-z_][A-Za-z_0-9]*)?|([A-Za-z_][A-Za-z_0-9]*)|"
+                   r"(&&|\|\||==|!=|>=|<=|[-+*/()<>!,]))")
+GLUED_NUMBER = re.compile(r"[eE][0-9+-]|[xX]")
 
 # Binding power of each binary operator; higher binds tighter.
 BINARY = {"||": 1, "&&": 2, "==": 3, "!=": 3, "<": 4, "<=": 4, ">": 4, ">=": 4, "+": 5, "-": 5, "*": 6, "/": 6}
@@ -51,7 +59,10 @@ def tokenize(text: str) -> list[str]:
         match = TOKEN.match(text, position)
         if not match or match.end() == position:
             raise FormulaError(f"Can't read '{text[position:position + 12]}' in {text}")
-        tokens.append(next(group for group in match.groups() if group is not None))
+        if match.group("glued") and GLUED_NUMBER.match(text, match.start("glued")):
+            raise FormulaError(f"Can't read the number '{match.group(0).strip()}' in {text}")
+        tokens.append(next(group for name, group in zip(("number", "glued", "name", "op"), match.groups())
+                           if group is not None and name != "glued"))
         position = match.end()
     return tokens
 

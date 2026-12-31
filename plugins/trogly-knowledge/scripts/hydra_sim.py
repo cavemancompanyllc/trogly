@@ -473,19 +473,14 @@ class HydraBattle(Battle):
         if digesting and not self.digesting(actor):
             self.release(actor, "digested")  # Digestion ran out of turns (cause Expired): the champion dies
 
-    def effect_targets(self, effect: dict[str, Any], context: sim_core.SkillContext, allies: list[Fighter],
-                       enemies: list[Fighter]) -> list[Fighter] | None:
-        group = super().effect_targets(effect, context, allies, enemies)
-        if group is not None and effect.get("target") in sim_core.DEAD_TARGETS:
-            group = [g for g in group if not self.held(g)]
-        return group
+    def can_be_revived(self, fighter: Fighter) -> bool:
+        """A swallowed or digested champion is out of reach: in a recorded fight Glorious Return revived the one dead
+        champion that wasn't digested, with 2 digested ones dead beside it, twice."""
+        return super().can_be_revived(fighter) and not self.held(fighter)
 
     def pick_target(self, actor: Fighter, skill: sim_core.Skill, allies: list[Fighter], enemies: list[Fighter]) -> Fighter | None:
         if "Devour" in skill.kinds():
             return self.feast_target
-        if skill.targets and "Dead" in skill.targets:
-            dead = [a for a in allies if not a.alive and not self.held(a)]
-            return dead[0] if dead else None
         if actor.side == "enemy" and head_brain(actor) == "Heal" and skill.label == "A3" \
                 and skill.targets in sim_core.ALLY_SKILL_TARGETS:
             # HydraHeadHealConvolutions: A3 scores -1000 on any ally but the most injured (lowest HP%, necks left out).
@@ -810,4 +805,5 @@ def devour_note(sim: HydraSimulator) -> str:
             "weighted by CRIT DMG) counts down on each Ravening head's turn, and a head that isn't digesting swallows "
             "the champion at 0. Digestion absorbs damage on the head (it scores, as in the game's result) until it "
             "breaks and the champion is spat out, or runs out of turns and the champion dies. " + release + " A "
-            "swallowed or digested champion can't be revived (digested: assumed).")
+            "swallowed or digested champion can't be revived: in a recorded fight Glorious Return, which revives 2, "
+            "brought back only the one dead champion that wasn't digested, twice.")
