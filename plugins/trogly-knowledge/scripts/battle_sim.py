@@ -75,7 +75,16 @@ KIND_GROUPS = {
     # The statuses whose own effect is a StatusChangeDamageMultiplier (Wrath's Vengeance is BloodRage).
     "StatusChangeDamageMultiplier_KindId": ("BloodRage", "MinotaurIncreaseDamage"),
     "FireMark_KindId": ("FireMark",),
+    "BlockDamage_KindId": ("BlockDamage",), "Unkillable_KindId": ("Unkillable",), "ReviveOnDeath_KindId": ("ReviveOnDeath",),
+    "Taunt_KindId": ("Taunt",), "TimeBomb_KindId": ("TimeBomb",),
 }
+# Control debuffs (relationAppliesControlEffect): Master Hexer's text lists them among those it won't extend.
+CONTROL_STATUSES = {"Stun", "Freeze", "Sleep", "Provoke", "Fear1", "Fear2", "Petrification"}
+# The scope prefix of an effect that applies once a turn per relation target (canUniqueApplyForRelationTargetCurrentTurn).
+RELATION_TARGET_SCOPE = "relation:"
+# A status's duration change as it is placed (EffectDurationModifier: Lasting Gifts, Master Hexer).
+DURATION_KIND = "EffectDurationModifier"
+DURATION_PHASE = "AfterStatusEffectToApplySelected"
 # The phase of a status's own damage that goes off when its holder uses a skill (Fire Mark: 25% of the holder's MAX HP
 # to itself, 5% to its allies, after any skill but A1).
 STATUS_SKILL_DAMAGE_PHASE = "AfterSkillUsed"
@@ -83,7 +92,7 @@ STATUS_DAMAGE_TARGETS = {"OwnerAllies"}
 # Effect kinds that roll their own chance: a blessing's cooldown starts only once that roll passes (SkillContext.went_off).
 ROLLED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "IncreaseStamina", "ReduceStamina", "ExtraTurn", "DestroyStats",
                 "PassiveReflectDamage", "DetonateContinuousDamage", "TransferDebuff", "ReduceCooldown",
-                "IncreaseCooldown"}
+                "IncreaseCooldown", "StealBuff", "RemoveBuff", "RemoveDebuff"}
 # Debuff transfers (TransferDebuff). The effect data names only where the debuffs go; from whom and how many are only in
 # the skill text ("transferring all debuffs from all allies to the target", "1 random debuff from this Champion to the
 # target"). Other wordings (to this Champion, to a random enemy, from the ally with the most debuffs, "each hit") are
@@ -146,7 +155,7 @@ SUPPORTED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "Heal", "Revive", "Incr
                    "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects", "ActionForVisualization",
                    "ChangeCalculatedDamage", "PassiveReflectDamage", "DetonateContinuousDamage", "DestroyStats",
                    "SetSpecificHeroCounter", "ExcludeHitType", "ChangeDefenceModifier", "PassiveChangeStats",
-                   "SetHeroCounter", "ActivateSkill", "TransferDebuff", COUNTER_KIND}
+                   "SetHeroCounter", "ActivateSkill", "TransferDebuff", "StealBuff", COUNTER_KIND}
 # Passive effects that do something when set off (the rest change damage or block effects, handled where those happen).
 # A passive debuff transfer (Sleeping Sage, Sacrificial Servant) moves debuffs to its owner: not simulated, reported.
 TRIGGERED_KINDS = SUPPORTED_KINDS - {"ChangeDamageMultiplier", "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects",
@@ -279,7 +288,36 @@ def text_settings(effect: dict[str, Any], skill: dict[str, Any]) -> dict[str, An
             settings["activated_skill"] = named.group(1).strip()
     if effect.get("kind") in COOLDOWN_KINDS:
         settings["cooldown_text"] = description
+    if effect.get("kind") == DURATION_KIND:
+        extends = duration_scope(effect, description)
+        if extends is not None:
+            settings["extends"] = extends
     return settings
+
+
+def duration_scope(effect: dict[str, Any], description: str) -> str | None:
+    """Which statuses a duration change works on, "buff" or "debuff": the effect kind its relation names (Master Hexer:
+    ApplyDebuff), else the one its text speaks of (Lasting Gifts: "extend the duration of any buff"). None when neither
+    says."""
+    kinds = set((effect.get("relation") or {}).get("kinds") or [])
+    if kinds == {"ApplyBuff"}:
+        return "buff"
+    if kinds == {"ApplyDebuff"}:
+        return "debuff"
+    if kinds:
+        return None
+    words = {w.lower() for w in re.findall(r"\b(buffs?|debuffs?)\b", description, re.IGNORECASE)}
+    found = {w.rstrip("s") for w in words}
+    return found.pop() if len(found) == 1 else None
+
+
+def ungated_steal(effect: dict[str, Any]) -> bool:
+    """A passive buff steal whose relation names neither an effect kind nor an effect (Totem Warden: "each time a buff is
+    placed on the enemy team", one steal for each type of buff placed at once; Joyful Song at turn start): what sets it
+    off or limits it is only in the skill text, so it would go off after any effect of its phase. Not simulated;
+    reported."""
+    relation = effect.get("relation") or {}
+    return effect.get("kind") == "StealBuff" and not relation.get("kinds") and relation.get("effect_id") is None
 
 
 def cooldown_sentences(text: str) -> list[str]:
@@ -856,7 +894,11 @@ class Battle:
             if not set(relation.get("phases") or []) & phases:
                 continue
             wanted = set(relation.get("kinds") or [])
-            if wanted and not wanted & (kinds or set()):
+            # At a turn's start nothing has been used yet: a relation there that names only the passive's own kind
+            # (the Heal set's Heal on BeforeTurnStarted) goes off as one naming none. In a recorded Clan Boss fight the
+            # Heal set healed its owner by 3% of MAX HP 37 times over his 36 turns.
+            own_kind_at_start = bool(phases & TURN_START_PHASES) and wanted == {passive["kind"]}
+            if wanted and not wanted & (kinds or set()) and not own_kind_at_start:
                 continue
             # A relation that names one effect fires only after that effect, not after any effect of its phase.
             if relation.get("effect_id") is not None and (related_effect or {}).get("id") != relation["effect_id"]:
@@ -944,7 +986,7 @@ class Battle:
             passing = []
             for target in targets or [None]:
                 try:
-                    if formula.run(effect["condition"], Resolver(self, actor, target, context)):
+                    if formula.run(effect["condition"], Resolver(self, actor, target, context, effect=effect)):
                         passing.append(target)
                 except formula.Unsupported as missing:
                     self.sim.miss(actor, f"{context.skill.name}: condition uses {missing.name}")
@@ -954,6 +996,8 @@ class Battle:
                     return
             targets = [t for t in passing if t is not None]
             if not targets and kind != "ExtraTurn":
+                if kind == "Revive" and effect.get("id") is not None:
+                    context.reached[effect["id"]] = []  # a revive that didn't go off reached no one (see below)
                 return
             if kind == "ExtraTurn" and not passing:
                 return
@@ -961,6 +1005,10 @@ class Battle:
                 self.unique_applied.add((actor.name, effect.get("id"), "turn"))
             if "canUniqueApplyForSkill" in effect["condition"] and kind != COUNTER_KIND:
                 self.unique_applied.add((actor.name, effect.get("id"), "skill"))
+            if "canUniqueApplyForRelationTargetCurrentTurn" in effect["condition"]:
+                # Each target the condition passed for, under the name the condition read (Resolver.relation_value).
+                self.unique_applied.update((actor.name, effect.get("id"), RELATION_TARGET_SCOPE + (context.relation_target or t).name)
+                                           for t in targets)
         self.count_use(actor, effect)
         chance = effect.get("chance")
         chance = None if chance is None else min(chance + context.skill.chance_bonus, 1.0)
@@ -1011,13 +1059,20 @@ class Battle:
                 if amount is not None:
                     self.heal(target, amount)
         elif kind == "Revive":
+            revived = []
             for target in targets:
                 if not target.alive and not target.has("BlockRevive"):
                     share = self.value(effect, context, target)
                     target.alive = True
                     target.hp = max(1.0, share if share and share > 1 else target.max_hp * (share or 0.3))
                     target.statuses = []
+                    revived.append(target)
                     notes.append(f"revives {target.name}")
+            # What RelationTarget means to effects tied to the revive (Humble Savior's 50% Turn Meter): the allies it
+            # brought back, none when no one was dead. Not the skill's chosen enemy: in a recorded Clan Boss fight the
+            # Demon Lord's Turn Meter grew by its speed alone over each of 5 Humble Savior uses that revived no one.
+            if effect.get("id") is not None:
+                context.reached[effect["id"]] = revived
         elif kind in ("IncreaseStamina", "ReduceStamina"):
             for target in targets:
                 if kind == "ReduceStamina" and "__ReduceStamina" in target.immune:
@@ -1050,6 +1105,10 @@ class Battle:
         elif kind in ("RemoveDebuff", "RemoveBuff"):
             selected = self.selected_statuses(effect)
             for target in targets:
+                # Its chance is rolled for each target, as a status's is (Condemn's 15%, Revelation's 75%).
+                if chance is not None and self.rng.random() >= chance:
+                    continue
+                context.went_off = True
                 removing = [s for s in target.statuses if s.buff == (kind == "RemoveBuff") and not s.special
                             and (selected is None or s.name in selected)]
                 limit = removal_count(effect, context.skill, len(removing))
@@ -1057,6 +1116,10 @@ class Battle:
                     target.statuses.remove(status)
                     context.removed += 1
                     self.after_unapplied(effect, status, context, allies, enemies, notes)
+        elif kind == "StealBuff":
+            if context.passive and ungated_steal(effect):
+                return  # reported as not simulated (Simulator.flag_unmodelled)
+            self.steal_buffs(effect, context, targets, chance, notes)
 
     def destroy_stats(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter], chance: float | None,
                       notes: list[str]) -> None:
@@ -1172,7 +1235,7 @@ class Battle:
         for status in moved:
             # Not the team's own debuff placement: kept out of the debuff odds (tallies).
             self.place_status({"name": status.name, "turns": status.turns}, False, None, context, recipients[0], notes,
-                              counted=False)
+                              counted=False, moved=True)
         if moved:
             notes.append(f"transfers {len(moved)} debuffs")
 
@@ -1355,12 +1418,48 @@ class Battle:
 
     def selected_statuses(self, effect: dict[str, Any]) -> set[str] | None:
         """UnapplyMode Selected: only the statuses whose type ids StatusEffectTypeIds lists (a status id is its
-        EffectType id); None when any buff or debuff can go."""
+        EffectType id); None when any buff or debuff can go. Selected without a StatusEffectTypeIds list selects any:
+        Hidden Gun and Creeping Petrify ("steals all buffs") carry Selected with no list, and in a recorded Clan Boss
+        fight each of their 4 uses on a buffed Demon Lord took its [Increase ATK]. A Selected removal with no list whose
+        relation names statuses takes only those (Standstill: relation kinds Freeze, "removes the [Freeze] debuff").
+        UnapplyMode AllExceptSelected: every status but those listed."""
         params = effect.get("params") or {}
-        if params.get("UnapplyStatusEffectParams.UnapplyMode") != "Selected":
+        mode = params.get("UnapplyStatusEffectParams.UnapplyMode")
+        if mode not in ("Selected", "AllExceptSelected"):
             return None
         ids = {int(i) for i in re.findall(r"\d+", str(params.get("UnapplyStatusEffectParams.StatusEffectTypeIds") or ""))}
+        if mode == "AllExceptSelected":
+            return {name for name, data in self.sim.status_types.items() if data.get("id") not in ids} if ids else None
+        if not ids:
+            named = set((effect.get("relation") or {}).get("kinds") or [])
+            statuses = {name for name in self.sim.status_types if name in named or status_family(name) in named}
+            return statuses or None
         return {name for name, data in self.sim.status_types.items() if data.get("id") in ids}
+
+    def steal_buffs(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter], chance: float | None,
+                    notes: list[str]) -> None:
+        """StealBuff: takes buffs off each target as RemoveBuff does (Selected statuses, UnapplyStatusEffectParams.Count;
+        its chance rolled for each target) and places them on the thief with the turns they had left (a [Shield] keeps
+        what it had left to absorb). In a recorded Clan Boss fight Ezio and Geomancer stole the Demon Lord's [Increase
+        ATK] 4 times: each time the boss had none left and the thief had it, for the turns the boss had left (2 or 1).
+        Not rolled against RES (assumed: all 4 landed)."""
+        actor = context.actor
+        selected = self.selected_statuses(effect)
+        for target in targets:
+            if chance is not None and self.rng.random() >= chance:
+                continue
+            context.went_off = True
+            taking = [s for s in target.statuses if s.buff and not s.special and (selected is None or s.name in selected)]
+            for status in taking[:removal_count(effect, context.skill, len(taking))]:
+                target.statuses.remove(status)
+                context.removed += 1
+                notes.append(f"steals {status.name} from {target.name}")
+                if not actor.alive:
+                    continue
+                self.place_status({"name": status.name, "turns": status.turns}, True, None, context, actor, notes, moved=True)
+                placed = next((s for s in actor.statuses if s.name == status.name), None)
+                if placed is not None and status.value:
+                    placed.value = max(placed.value, status.value)
 
     def after_unapplied(self, effect: dict[str, Any], status: "Status", context: "SkillContext", allies: list[Fighter],
                         enemies: list[Fighter], notes: list[str]) -> None:
@@ -1454,7 +1553,10 @@ class Battle:
         if not text:
             return None
         try:
-            return formula.run(text, Resolver(self, context.actor, target, context))
+            # A set skill's effect carries its set count, which its formula reads (sameSkillCount: the Heal set's 3%
+            # of MAX HP times the sets worn).
+            passive = effect if "sameSkillCount" in text and "same_skill_count" in effect else None
+            return formula.run(text, Resolver(self, context.actor, target, context, passive=passive))
         except formula.Unsupported as missing:
             self.sim.miss(context.actor, f"{context.skill.name}: formula uses {missing.name}")
         except formula.FormulaError:
@@ -1904,7 +2006,9 @@ class Battle:
     # Buffs and debuffs
 
     def place_status(self, status: dict[str, Any], buff: bool, chance: float | None, context: "SkillContext",
-                     target: Fighter, notes: list[str], counted: bool = True) -> None:
+                     target: Fighter, notes: list[str], counted: bool = True, moved: bool = False) -> None:
+        """`moved`: a status taken from another holder (a transfer, a steal) keeps the turns it had left; no duration
+        change of the one moving it applies."""
         name = status["name"]
         actor = context.actor
         # Debuff odds are reported for the player's team only; the boss's own debuffs aren't counted, nor (`counted`)
@@ -1939,6 +2043,8 @@ class Battle:
             if target.count_of(True) >= self.sim.constants["max_applied_buff_effects"]:
                 return
         turns = int(status.get("turns") or 0)
+        if turns > 0 and not moved:
+            turns += self.duration_bonus(name, buff, context, target, notes)
         value = 0.0
         if name == "Shield":
             value = self.shield_value(context, target)
@@ -1958,6 +2064,42 @@ class Battle:
             target.statuses.append(Status(name, turns, actor, buff, value,
                                           fresh=(target is actor and self.turn_owner in (None, actor)) or countered))
         notes.append(f"{name} on {target.name}")
+
+    def duration_bonus(self, name: str, buff: bool, context: "SkillContext", target: Fighter, notes: list[str]) -> int:
+        """Turns the placer's duration changes add to a status it places (EffectDurationModifier on
+        AfterStatusEffectToApplySelected): each one whose scope (duration_scope) and condition fit rolls its chance on
+        its own for each status placed. In a recorded Clan Boss fight Lasting Gifts (30%) left 18 of 62 [Strengthen]
+        buffs Masahiro placed at 3 turns instead of 2, and Master Hexer (30%) 11 of 51 of Xenomorph's [Poison] debuffs
+        at 3; Fire Mark, which Master Hexer's condition leaves out, kept its 2 turns all 6 times."""
+        owner = context.actor
+        bonus = 0
+        for passive in owner.passives:
+            if passive["kind"] != DURATION_KIND or DURATION_PHASE not in ((passive.get("relation") or {}).get("phases") or []):
+                continue
+            if passive.get("extends") != ("buff" if buff else "debuff") or not self.passive_active(owner, passive):
+                continue
+            if passive.get("condition"):
+                try:
+                    resolver = Resolver(self, owner, target, context, related_status=name, relation_target=target)
+                    # The owner places this status, so it produced it, also from a passive set off by a hit on it.
+                    resolver.owner_produces, resolver.related_producer = True, owner
+                    if not formula.run(passive["condition"], resolver):
+                        continue
+                except (formula.Unsupported, formula.FormulaError):
+                    self.sim.miss(owner, f"passive {passive.get('skill_name')}: condition {passive['condition']}")
+                    continue
+            chance = passive.get("chance")
+            if chance is not None and self.rng.random() >= chance:
+                continue
+            try:
+                extra = int(float(passive.get("multiplier") or 0))
+            except ValueError:
+                self.sim.miss(owner, f"passive {passive.get('skill_name')}: duration change {passive.get('multiplier')}")
+                continue
+            if extra:
+                bonus += extra
+                notes.append(f"{passive.get('skill_name')}: {name} +{extra} turn")
+        return bonus
 
     def shield_value(self, context: "SkillContext", target: Fighter) -> float:
         for effect in context.skill.effects:
@@ -2090,8 +2232,10 @@ class Resolver:
                  damage: float | None = None, related_effect: dict[str, Any] | None = None, related_status: str | None = None,
                  scales_by_hp: bool = False, related_producer: Fighter | None = None, owner_produces: bool = True,
                  relation_target: Fighter | None = None, detonated: bool = False,
-                 passive: dict[str, Any] | None = None):
+                 passive: dict[str, Any] | None = None, effect: dict[str, Any] | None = None):
         self.battle = battle
+        # The effect whose condition this is, when known: once-a-turn effects are recorded under its id (unique_key).
+        self.effect = effect
         # The passive effect whose formula this is, when known (its set's sameSkillCount).
         self.passive = passive
         # Damage from activated (detonated) statuses: relatedEffectWasDetonated, which the Clan Boss's caps read.
@@ -2169,6 +2313,7 @@ class Resolver:
             "REL_PRODUCER_RARITY": lambda: float(self.related_producer.rarity if self.related_producer else 0),
             "relatedEffectId": lambda: float((self.related_effect or {}).get("id") or 0),
             "relatedStatusEffectTypeId": lambda: float(status_code(self.related_status)) if self.related_status else 0.0,
+            "relationAppliesControlEffect": lambda: float(self.related_status in CONTROL_STATUSES),
             "aliveEnemiesCount": lambda: sum(1 for f in self.battle.fighters if f.side != owner.side and f.alive),
             "deadAlliesCount": lambda: sum(1 for f in self.battle.fighters if f.side == owner.side and not f.alive),
             "targetIsBoss": lambda: float(target is not None and target.boss),
@@ -2236,6 +2381,13 @@ class Resolver:
                 raise formula.Unsupported(name)
             return float(self.unique_key(self.target.name) not in self.battle.unique_applied)
         target = self.relation_target if self.relation_target is not None else self.target
+        if name == "canUniqueApplyForRelationTargetCurrentTurn":
+            # Once a turn for each target of the hits that set it off (Monster Hunter's 5% Turn Meter: in a recorded Clan
+            # Boss fight it went off once in each of Tholin's turns with an AoE hit on the boss, 21 times, also in turns
+            # with two AoE skills or a skill hitting twice), as apply_effect records it.
+            if target is None:
+                raise formula.Unsupported(name)
+            return float(self.unique_key(RELATION_TARGET_SCOPE + target.name) not in self.battle.unique_applied)
         if name in ("relationTargetIsAlly", "relationTargetIsBoss", "REL_TRG_HP", "REL_TRG_CUR_HP", "targetIsDying",
                     "relationTargetIsDead"):
             if target is None:
@@ -2306,8 +2458,12 @@ class Resolver:
         return float(self.context.dealt)
 
     def unique_key(self, scope: str) -> tuple[str, Any, str]:
-        """The key an effect that applies once per turn (per target, or per turn as a whole) is recorded under."""
-        effect_id = self.context.skill.effects[0].get("id") if self.context and self.context.skill.effects else None
+        """The key an effect that applies once per turn (per target, or per turn as a whole) is recorded under: the id of
+        the effect whose condition this is, as apply_effect records it (else the skill's first effect: a passive's own)."""
+        if self.effect is not None:
+            effect_id = self.effect.get("id")
+        else:
+            effect_id = self.context.skill.effects[0].get("id") if self.context and self.context.skill.effects else None
         return (self.owner.name, effect_id, scope)
 
     def call(self, name: str, args: list[Any]) -> float:
@@ -2357,6 +2513,12 @@ class Resolver:
                 raise formula.Unsupported(f"{name}({args[0]})")
             return float(any((status_family(s.name) in families or s.name in families) and s.producer is self.owner
                              for s in self.target.statuses))
+        if name == "RelationAppliesEffectOfKind":
+            # The status being placed (a duration change's related status) is of that kind.
+            families = KIND_GROUPS.get(str(args[0]))
+            if self.related_status is None or families is None:
+                raise formula.Unsupported(f"{name}({args[0]})")
+            return float(status_family(self.related_status) in families or self.related_status in families)
         if name == "ABS":
             return abs(float(args[0]))
         if name == "TargetCounterWithId":
@@ -2682,6 +2844,12 @@ class Simulator:
             phases = set((passive.get("relation") or {}).get("phases") or [])
             if kind == DEFENCE_CHANGE_KIND and DEFENCE_CHANGE_PHASE in phases:
                 continue  # read by each hit (Battle.defence_changes)
+            if kind == DURATION_KIND and DURATION_PHASE in phases and passive.get("extends"):
+                continue  # read as each status is placed (Battle.duration_bonus)
+            if ungated_steal(passive):
+                self.miss(fighter, f"passive {passive.get('skill_name')}: StealBuff (what sets it off or limits it is "
+                                   "only in the skill text)")
+                continue
             if kind == "ActivateSkill" and passive.get("target") not in ACTIVATE_OWNER_TARGETS:
                 self.miss(fighter, f"passive {passive.get('skill_name')}: ActivateSkill on {passive.get('target')}")
                 continue
@@ -2921,6 +3089,11 @@ def assumptions(sim: Simulator) -> list[str]:
         "among all (assumed). A set skill has no text in the knowledge file, so it changes every skill (assumed). A "
         "text that mixes these wordings (Unfair Fight), names one champion where the effect reaches all (Psychic "
         "Overload), or changes another champion's skill in use (Phasing) is reported as not simulated.",
+        "A buff steal (Hidden Gun, Creeping Petrify) moves the buffs to the thief with the turns they had left "
+        "(recorded Clan Boss fights); it isn't rolled against RES (assumed: every recorded steal landed). A steal's or "
+        "a removal's chance is rolled for each target, as a status's is (assumed). Duration "
+        "changes (Lasting Gifts, Master Hexer) roll their chance for each buff or debuff their owner places, except "
+        "those their condition leaves out; a moved or stolen status keeps its turns (assumed).",
     ]
     if sim.fallback_statuses:
         notes.append("This knowledge file predates the export of status effect types, so "

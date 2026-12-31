@@ -3070,3 +3070,293 @@ def test_a_sentence_that_only_mentions_a_cooldown_doesnt_count_as_a_wording(know
     battle.apply_effect(change, context, [hero], [boss], [])
     assert hero.cooldowns == {"A1": 0, "A2": 1, "A3": 2}
     assert not sim.missing.get("Poisoner")
+
+
+# Revives, steals, duration changes, turn-start set skills, once-a-turn Turn Meter
+
+
+def savior_skill():
+    """Humble Savior's shape: revive all dead allies, then 50% Turn Meter to those the revive reached, then an AoE hit."""
+    revive = {**effect("Revive", "AllDeadAllies", "0.5"), "id": 601}
+    meter = {**effect("IncreaseStamina", "RelationTarget", "0.5*MAX_STAMINA"), "id": 602,
+             "relation": {"effect_id": 601, "kinds": [], "phases": ["AfterEffectProcessedOnTarget"]}}
+    hit = {**effect("Damage", "AllEnemies", "1*ATK"), "id": 603}
+    return battle_sim.Skill("A3", "Humble Savior", 5, 0, 0, "AliveEnemies", [revive, meter, hit])
+
+
+def test_a_revives_turn_meter_goes_only_to_those_it_revived(knowledge):
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    battle.use_skill(hero, savior_skill(), [])
+    assert boss.stamina == 0 and tank.stamina == 0  # no one was dead: no one gets the Turn Meter, the boss least
+    battle.die(tank, boss)
+    battle.use_skill(hero, savior_skill(), [])
+    assert tank.alive and tank.stamina == sim.to_turn // 2
+    assert boss.stamina == 0
+
+
+STEAL_ALL = {"UnapplyStatusEffectParams.Count": "-1", "UnapplyStatusEffectParams.UnapplyMode": "Selected"}
+
+
+def test_a_steal_moves_every_buff_with_its_turns_to_the_thief(knowledge):
+    # Hidden Gun's shape: Selected with no status list and Count -1 takes every buff.
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    boss.statuses = [battle_sim.Status("IncreaseAttack25", 2, boss, True), battle_sim.Status("Shield", 1, boss, True, 5000.0),
+                     battle_sim.Status("DecreaseDefence60", 2, hero, False)]
+    steal = {**effect("StealBuff", "Target"), "id": 701, "params": STEAL_ALL}
+    battle.apply_effect(steal, battle_sim.SkillContext(hero, battle_sim.Skill("A3", "Hidden Gun", 3, 0, 0, None, [steal]), boss),
+                        [hero, tank], [boss], [])
+    assert [s.name for s in boss.statuses] == ["DecreaseDefence60"]
+    assert sorted((s.name, s.turns, s.value) for s in hero.statuses) == [("IncreaseAttack25", 2, 0.0), ("Shield", 1, 5000.0)]
+    assert not sim.missing.get("Poisoner")
+
+
+def test_a_removal_with_a_status_list_still_takes_only_those(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    boss.statuses = [battle_sim.Status("IncreaseAttack25", 2, boss, True), battle_sim.Status("Shield", 1, boss, True, 5000.0)]
+    battle.sim.status_types = {"Shield": {"id": 60}, "IncreaseAttack25": {"id": 120}}
+    strip = {**effect("RemoveBuff", "Target"), "id": 702,
+             "params": {**STEAL_ALL, "UnapplyStatusEffectParams.StatusEffectTypeIds": "60"}}
+    battle.apply_effect(strip, battle_sim.SkillContext(hero, battle_sim.Skill("A2", "Strip", 3, 0, 0, None, [strip]), boss),
+                        [hero, tank], [boss], [])
+    assert [s.name for s in boss.statuses] == ["IncreaseAttack25"]
+
+
+GIFTS_TEXT = ("Has a 30% chance to extend the duration of any buff cast by this Champion by 1 turn.\r\n\r\nIt will not extend "
+              "[Block Damage], [Unkillable], [Revive on Death], or [Taunt] buffs.")
+GIFTS = {**effect("EffectDurationModifier", "RelationTarget", "1", chance=0.3, condition=(
+    "isOwnerProduceRelatedEffect&&!(RelationAppliesEffectOfKind(BlockDamage_KindId)||RelationAppliesEffectOfKind(Unkillable_KindId)"
+    "||RelationAppliesEffectOfKind(ReviveOnDeath_KindId)||RelationAppliesEffectOfKind(Taunt_KindId))")),
+    "id": 5003511, "passive": True, "relation": {"effect_id": None, "kinds": [], "phases": ["AfterStatusEffectToApplySelected"]}}
+HEXER_TEXT = "Has a 30% chance to extend the duration of any debuff cast by this Champion by 1 turn."
+HEXER = {**effect("EffectDurationModifier", "RelationTarget", "1", chance=0.3, condition=(
+    "isOwnerProduceRelatedEffect&&!(relationAppliesControlEffect||RelationAppliesEffectOfKind(Provoke_KindId)"
+    "||RelationAppliesEffectOfKind(TimeBomb_KindId)||RelationAppliesEffectOfKind(Fear_KindId)"
+    "||RelationAppliesEffectOfKind(FireMark_KindId))&&!relationTargetIsAlly")),
+    "id": 5003541, "passive": True, "relation": {"effect_id": None, "kinds": ["ApplyDebuff"], "phases": ["AfterStatusEffectToApplySelected"]}}
+
+
+def duration_battle(knowledge, monkeypatch, roll):
+    """The Poisoner with Lasting Gifts and Master Hexer as masteries, the Tank, and the boss; every roll is `roll`."""
+    monkeypatch.setattr(rules, "is_resisted", lambda accuracy, resistance, rng: False)
+    knowledge.raw["skills"]["500351"] = skill("Lasting Gifts", targets=None, effects=[GIFTS], description=GIFTS_TEXT)
+    knowledge.raw["skills"]["500354"] = skill("Master Hexer", targets=None, effects=[HEXER], description=HEXER_TEXT)
+    state = json.loads(json.dumps(STATE))
+    state["champions"][0]["masteries"] = ["500351", "500354"]
+    sim = battle_sim.Simulator(knowledge, state)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    hero, tank, boss = sim.fresh_copy(sim.team_fighters([{"champion": "Poisoner"}, {"champion": "Tank"}])
+                                      + [sim.boss_fighter(stage, None)])
+    battle = battle_sim.Battle(sim, [hero, tank, boss], 1, record=False)
+    battle.rng.random = lambda: roll
+    return sim, battle, hero, tank, boss
+
+
+def placed_turns(battle, hero, target, name, buff, **options):
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("A2", "Gift", 3, 0, 0, None, []), target)
+    battle.place_status({"name": name, "turns": 2}, buff, None, context, target, [], **options)
+    return next(s.turns for s in target.statuses if s.name == name)
+
+
+def test_duration_changes_extend_their_own_kind_of_status_when_their_roll_passes(knowledge, monkeypatch):
+    sim, battle, hero, tank, boss = duration_battle(knowledge, monkeypatch, roll=0.1)
+    assert placed_turns(battle, hero, tank, "ReduceDamageTaken25", True) == 3  # Lasting Gifts: a buff
+    assert placed_turns(battle, hero, boss, "DecreaseDefence60", False) == 3  # Master Hexer: a debuff, once
+    # The kinds their conditions leave out keep their turns.
+    for kept in ("Unkillable", "BlockDamage", "ReviveOnDeath", "Taunt"):
+        assert placed_turns(battle, hero, tank, kept, True) == 2
+    boss.immune = set()  # a Clan Boss shrugs off Stun; the condition is what's tested here
+    for kept in ("FireMark", "Stun", "TimeBomb"):
+        assert placed_turns(battle, hero, boss, kept, False) == 2
+    # A buff moved from someone else (a steal, a transfer) keeps the turns it had.
+    assert placed_turns(battle, hero, hero, "IncreaseAttack25", True, moved=True) == 2
+    assert not any("Lasting Gifts" in item or "Master Hexer" in item for item in sim.missing.get("Poisoner", set()))
+
+
+def test_duration_changes_leave_the_status_alone_when_their_roll_fails(knowledge, monkeypatch):
+    _, battle, hero, tank, boss = duration_battle(knowledge, monkeypatch, roll=0.5)
+    assert placed_turns(battle, hero, tank, "ReduceDamageTaken25", True) == 2
+    assert placed_turns(battle, hero, boss, "DecreaseDefence60", False) == 2
+
+
+def test_a_duration_change_reads_its_scope_from_its_relation_or_its_text():
+    assert battle_sim.duration_scope(HEXER, HEXER_TEXT) == "debuff"
+    assert battle_sim.duration_scope(GIFTS, GIFTS_TEXT) == "buff"
+    assert battle_sim.duration_scope(GIFTS, "Extends buffs and debuffs by 1 turn.") is None
+
+
+HEAL_SET = {**passive("Heal", "Owner", "HP*0.03*sameSkillCount", "isOwnersTurn", phase="BeforeTurnStarted", kinds=("Heal",),
+                      effect_no=10002001), "skill_name": "Immortal set", "same_skill_count": 2}
+
+
+def test_the_heal_set_heals_its_owner_at_the_start_of_each_of_his_turns(knowledge):
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.passives = hero.passives + [HEAL_SET]
+    hero.hp = hero.max_hp / 2
+    battle.turn_owner = tank
+    battle.fire(hero, battle_sim.TURN_START_PHASES, [])
+    assert hero.hp == pytest.approx(hero.max_hp / 2)  # not his turn
+    battle.turn_owner = hero
+    battle.fire(hero, battle_sim.TURN_START_PHASES, [])
+    assert hero.hp == pytest.approx(hero.max_hp * 0.56)  # 3% of MAX HP per set worn, two sets
+    assert not sim.missing.get("Poisoner")
+
+
+def test_a_turn_start_passive_naming_another_kind_still_waits_for_it(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.passives = hero.passives + [{**HEAL_SET, "relation": {"effect_id": None, "kinds": ["ContinuousDamage"],
+                                                               "phases": ["BeforeTurnStarted"]}}]
+    hero.hp = hero.max_hp / 2
+    battle.turn_owner = hero
+    battle.fire(hero, battle_sim.TURN_START_PHASES, [])
+    assert hero.hp == pytest.approx(hero.max_hp / 2)
+
+
+MONSTER_HUNTER = {**passive("IncreaseStamina", "Owner", "0.05*MAX_STAMINA", "relatedEffectIsAoe&&isOwnerProduceRelatedEffect"
+                            "&&!relationTargetIsAlly&&canUniqueApplyForRelationTargetCurrentTurn", effect_no=1000521),
+                  "skill_name": "Monster Hunter set"}
+
+
+def test_a_once_a_turn_per_target_effect_goes_off_once_for_a_skill_hitting_twice(knowledge):
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.passives = hero.passives + [MONSTER_HUNTER]
+    fury = battle_sim.Skill("A3", "Rabid Fury", 3, 0, 0, "AliveEnemies",
+                            [{**effect("Damage", "AllEnemies", "1*ATK"), "id": 801}, {**effect("Damage", "AllEnemies", "1*ATK"), "id": 802}])
+    five = battle_sim.stamina_change("0.05*MAX_STAMINA", 0, sim.to_turn)
+    battle.turn_owner = hero
+    battle.use_skill(hero, fury, [])
+    assert hero.stamina == five
+    battle.unique_applied.clear()  # a new turn
+    battle.use_skill(hero, fury, [])
+    assert hero.stamina == 2 * five
+    assert not sim.missing.get("Poisoner")
+
+
+def test_a_removal_or_a_steal_rolls_its_chance_for_each_target(knowledge):
+    for kind, roll, left_on_boss in (("RemoveBuff", 0.6, 1), ("RemoveBuff", 0.4, 0), ("StealBuff", 0.6, 1), ("StealBuff", 0.4, 0)):
+        _, battle, hero, tank, boss = transfer_battle(knowledge, roll=roll)
+        boss.statuses = [battle_sim.Status("IncreaseAttack25", 2, boss, True)]
+        taking = {**effect(kind, "Target", chance=0.5), "id": 703, "params": STEAL_ALL}
+        context = battle_sim.SkillContext(hero, battle_sim.Skill("A2", "Condemn", 3, 0, 0, None, [taking]), boss)
+        battle.apply_effect(taking, context, [hero, tank], [boss], [])
+        assert len(boss.statuses) == left_on_boss, (kind, roll)
+        assert context.went_off == (left_on_boss == 0)
+        if kind == "StealBuff":
+            assert len(hero.statuses) == 1 - left_on_boss
+    # Two targets: the first roll fails, the second passes; only the second loses its buff.
+    for kind in ("RemoveBuff", "StealBuff"):
+        _, battle, hero, tank, boss = transfer_battle(knowledge)
+        rolls = iter([0.6, 0.4])
+        battle.rng.random = lambda: next(rolls)
+        tank.statuses = [battle_sim.Status("IncreaseAttack25", 2, tank, True)]
+        boss.statuses = [battle_sim.Status("IncreaseDefence60", 2, boss, True)]
+        taking = {**effect(kind, "AllEnemies", chance=0.5), "id": 707, "params": STEAL_ALL}
+        context = battle_sim.SkillContext(hero, battle_sim.Skill("A3", "Condemn", 3, 0, 0, None, [taking]), boss)
+        battle.apply_effect(taking, context, [hero], [tank, boss], [])
+        assert (len(tank.statuses), len(boss.statuses)) == (1, 0), kind
+        if kind == "StealBuff":
+            assert [s.name for s in hero.statuses] == ["IncreaseDefence60"]
+
+
+def test_a_revive_whose_condition_fails_gives_its_turn_meter_to_no_one(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    savior = savior_skill()
+    savior.effects[0] = {**savior.effects[0], "condition": "deadAlliesCount>=2"}
+    battle.die(tank, boss)
+    battle.use_skill(hero, savior, [])
+    assert not tank.alive
+    assert boss.stamina == 0 and hero.stamina == 0
+
+
+def test_a_once_a_turn_per_target_effect_after_a_hit_is_keyed_by_its_own_id(knowledge):
+    # An active skill: the hit comes first, the once-a-turn Turn Meter second (Crippling Blows' shape).
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    meter = {**effect("IncreaseStamina", "Owner", "0.05*MAX_STAMINA", condition="canUniqueApplyForRelationTargetCurrentTurn"),
+             "id": 812}
+    strike = battle_sim.Skill("A1", "Strike", 0, 0, 0, "AliveEnemies", [{**effect("Damage", "Target", "1*ATK"), "id": 811}, meter])
+    five = battle_sim.stamina_change("0.05*MAX_STAMINA", 0, sim.to_turn)
+    battle.use_skill(hero, strike, [])
+    battle.use_skill(hero, strike, [])  # the same turn
+    assert hero.stamina == five
+
+
+def test_a_once_a_turn_per_target_effect_on_all_enemies_counts_each_enemy(knowledge):
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    meter = {**effect("IncreaseStamina", "AllEnemies", "0.05*MAX_STAMINA", condition="canUniqueApplyForRelationTargetCurrentTurn"),
+             "id": 821}
+    skill_used = battle_sim.Skill("A2", "Agonize", 3, 0, 0, None, [meter])
+    five = battle_sim.stamina_change("0.05*MAX_STAMINA", 0, sim.to_turn)
+    for _ in range(2):  # the same turn
+        battle.apply_effect(meter, battle_sim.SkillContext(hero, skill_used, boss), [hero], [tank, boss], [])
+    assert (tank.stamina, boss.stamina) == (five, five)
+
+
+def test_a_duration_change_extends_a_status_its_owner_places_from_a_passive_set_off_by_a_hit(knowledge, monkeypatch):
+    _, battle, hero, tank, boss = duration_battle(knowledge, monkeypatch, roll=0.1)
+    reaction = battle_sim.Skill("P", "Retaliate", 0, 0, 0, None, [])
+    context = battle_sim.SkillContext(hero, reaction, boss, passive=True, owner_produces=False, relation_target=hero)
+    battle.place_status({"name": "ReduceDamageTaken25", "turns": 2}, True, None, context, hero, [])
+    assert hero.statuses[-1].turns == 3
+
+
+def test_all_except_selected_takes_every_status_but_those_listed(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    battle.sim.status_types = {"Shield": {"id": 60}, "IncreaseAttack25": {"id": 120}}
+    boss.statuses = [battle_sim.Status("IncreaseAttack25", 2, boss, True), battle_sim.Status("Shield", 1, boss, True, 5000.0)]
+    strip = {**effect("RemoveBuff", "Target"), "id": 704,
+             "params": {"UnapplyStatusEffectParams.Count": "-1", "UnapplyStatusEffectParams.UnapplyMode": "AllExceptSelected",
+                        "UnapplyStatusEffectParams.StatusEffectTypeIds": "60"}}
+    battle.apply_effect(strip, battle_sim.SkillContext(hero, battle_sim.Skill("A2", "Strip", 3, 0, 0, None, [strip]), boss),
+                        [hero, tank], [boss], [])
+    assert [s.name for s in boss.statuses] == ["Shield"]
+
+
+def test_a_removal_whose_relation_names_a_status_takes_that_status(knowledge):
+    # Standstill's shape: Selected, no list, Count 1, relation kinds Freeze; its text removes the [Freeze].
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    battle.sim.status_types = {"Freeze": {"id": 5}, "DecreaseDefence60": {"id": 151}}
+    boss.statuses = [battle_sim.Status("DecreaseDefence60", 2, hero, False), battle_sim.Status("Freeze", 1, hero, False)]
+    thaw = {**effect("RemoveDebuff", "Target"), "id": 705, "relation": {"effect_id": 1, "kinds": ["Freeze"], "phases": []},
+            "params": {"UnapplyStatusEffectParams.Count": "1", "UnapplyStatusEffectParams.UnapplyMode": "Selected"}}
+    battle.apply_effect(thaw, battle_sim.SkillContext(hero, battle_sim.Skill("A2", "Standstill", 3, 0, 0, None, [thaw]), boss),
+                        [hero, tank], [boss], [])
+    assert [s.name for s in boss.statuses] == ["DecreaseDefence60"]
+
+
+TOTEM = {**passive("StealBuff", "RandomEnemy", condition="!relationProducerIsAlly", phase="AfterEffectProcessed", kinds=()),
+         "params": STEAL_ALL, "skill_name": "Totem Ward"}
+DEFENSE = {**passive("StealBuff", "RelationProducer", condition="!relationProducerIsAlly&&ownerIsRelatedEffectTarget"),
+           "params": STEAL_ALL, "skill_name": "Grim Defense"}
+
+
+def test_a_passive_steal_whose_trigger_is_only_in_its_text_is_reported_and_steals_nothing(knowledge):
+    sim, battle, hero, boss = mastery_battle(knowledge, {"500901": TOTEM, "500902": DEFENSE})
+    missing = sim.missing.get("Poisoner", set())
+    assert any("500901" in item and "StealBuff" in item for item in missing), missing
+    assert not any("500902" in item for item in missing)
+    for steal, stolen in ((TOTEM, 0), (DEFENSE, 1)):
+        boss.statuses, hero.statuses = [battle_sim.Status("IncreaseAttack25", 2, boss, True)], []
+        reaction = battle_sim.Skill("P", steal["skill_name"], 0, 0, 0, None, [steal])
+        context = battle_sim.SkillContext(hero, reaction, boss, passive=True, owner_produces=False)
+        battle.apply_effect(steal, context, [hero], [boss], [])
+        assert len(hero.statuses) == stolen, steal["skill_name"]
+
+
+def test_a_stolen_or_transferred_status_keeps_its_turns_under_a_duration_change(knowledge, monkeypatch):
+    _, battle, hero, tank, boss = duration_battle(knowledge, monkeypatch, roll=0.1)
+    boss.statuses = [battle_sim.Status("IncreaseAttack25", 2, boss, True)]
+    steal = {**effect("StealBuff", "Target"), "id": 706, "params": STEAL_ALL}
+    battle.apply_effect(steal, battle_sim.SkillContext(hero, battle_sim.Skill("A3", "Hidden Gun", 3, 0, 0, None, [steal]), boss),
+                        [hero, tank], [boss], [])
+    assert [(s.name, s.turns) for s in hero.statuses] == [("IncreaseAttack25", 2)]
+    tank.statuses = [battle_sim.Status("DecreaseDefence60", 2, boss, False)]
+    battle.use_skill(hero, transfer_skill(), [])
+    assert ("DecreaseDefence60", 2, "Poisoner") in debuffs(boss)
+
+
+def test_a_passive_naming_its_own_kind_waits_for_it_outside_a_turns_start(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.passives = hero.passives + [{**HEAL_SET, "relation": {"effect_id": None, "kinds": ["Heal"], "phases": ["AfterSkillUsed"]}}]
+    hero.hp = hero.max_hp / 2
+    battle.turn_owner = hero
+    battle.fire(hero, battle_sim.SKILL_PHASES, [], kinds={"Damage"})
+    assert hero.hp == pytest.approx(hero.max_hp / 2)
