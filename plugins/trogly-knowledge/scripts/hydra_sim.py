@@ -1,11 +1,13 @@
 """Alliance Hydra battles on the whole-battle simulator: four heads at once, a turn limit, and the player's own focus
 order. Design and status: Feature #759 (story #761); the engine is `battle_sim`.
 
-The score is the damage the team deals to the heads (necks included). A head that reaches 0 HP is decapitated after
-the hit's own passives run (Tide of Hope heals the team). Its Shed Head passive turns it into the hero variant its
-Transformation names (the neck); the neck's GrowHydraHead skill later replaces it with a fresh head
-(GrowHydraHeadProcessor, 0x182DC3D10): a head type not standing, its own with GrowSelfProbability and each other with an
-equal share of the rest (NewHeadSetup, 0x182DB6750). Knowledge files without hero variants keep a decapitated head down.
+The score is the damage the team deals to the heads (necks included), as the game's result counts it: HP damage plus
+what the heads' Cocoons (Decay's Life Barrier) and Digestion absorb; a Shield's absorbed damage doesn't count. A head
+that reaches 0 HP is decapitated after the hit's own passives run (Tide of Hope heals the team). Its Shed Head passive
+turns it into the hero variant its Transformation names (the neck); the neck's GrowHydraHead skill later replaces it with
+a fresh head (GrowHydraHeadProcessor, 0x182DC3D10): a head type not standing, its own with GrowSelfProbability and each
+other with an equal share of the rest (NewHeadSetup, 0x182DB6750). Knowledge files without hero variants keep a
+decapitated head down.
 
 Devour (build 2026-10-19). Ravening places a Hunger counter on one champion when none has one
 (PlaceHungerCounterProcessor, 0x182DD2050): the first time on the champion with the most CRIT DMG, later at random
@@ -201,12 +203,14 @@ class HydraBattle(Battle):
         self.focus = [name.lower() for name in focus]
         self.turn_count = 0
         self.decapitations: list[dict[str, Any]] = []
-        self.taken: dict[str, float] = {}
+        self.taken: dict[str, float] = {}  # the team's damage to each head: HP, Cocoon and Digestion (the game's result)
+        self.hp_taken: dict[str, float] = {}  # of which HP
         self.swallowed: list[tuple[Fighter, Fighter]] = []  # (head, the champion it is digesting)
         self.digested: set[str] = set()
         self.spat_out: dict[str, int] = {}  # champion: the battle turn it was last spat out
         self.devours: list[dict[str, Any]] = []
-        self.absorbed = 0.0
+        self.absorbed = 0.0  # the team's damage Digestion absorbed
+        self.cocooned = 0.0  # the team's damage Cocoons absorbed
         self.feast_target: Fighter | None = None
         self.vengeances: list[dict[str, Any]] = []
         self.redirects = 0
@@ -234,6 +238,8 @@ class HydraBattle(Battle):
             "damage": round(sum(f.damage_dealt for f in team)),
             "by_champion": {f.name: round(f.damage_dealt) for f in team},
             "by_head": {name: round(amount) for name, amount in self.taken.items()},
+            "hp_by_head": {name: round(amount) for name, amount in self.hp_taken.items()},
+            "cocooned": round(self.cocooned),
             "turns": self.turn_count,
             "team_alive": sum(f.alive for f in team),
             "reached_limit": self.turn_count >= turn_limit,
@@ -506,29 +512,45 @@ class HydraBattle(Battle):
         return self.redirect(actor, skill, alive[0])
 
     def receive(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
-        """A digesting head's Digestion absorbs damage first (DigestionProcessor, an AbsorbDamageProcessor); once it is
-        empty the champion inside is spat out (cause Destroyed). Absorbed damage takes no HP, so it doesn't score.
-        A hit (not damage over time, not reflected damage) on a head with Wrath's counter adds 1 to it, unless the head
-        has Vengeance."""
+        """A hit (not damage over time, not reflected damage) on a head with Wrath's counter adds 1 to it, unless the head
+        has Vengeance; a hit its Cocoon absorbs counts too (a recorded Hydra fight: Vengeance after 19 hits, 10 of them
+        taken whole by the Cocoon). The damage then goes through absorb."""
         counter = self.hit_counter(target) if not (self.over_time or self.reflecting) and target.alive else None
         if counter is not None and not any(s.name == VENGEANCE for s in target.statuses):
             counter.value += 1
+        return super().receive(target, dealer, amount)
+
+    def absorb(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
+        """After a Shield and a Cocoon (Battle.absorb), a digesting head's Digestion absorbs damage (DigestionProcessor,
+        an AbsorbDamageProcessor); once it is empty the champion inside is spat out (cause Destroyed). The recorded
+        fight puts Digestion last: a hit emptied a Shield, then went into Digestion; poison emptied a Cocoon, then went
+        into Digestion. Digestion's absorbed damage scores, as the game's result counts it."""
+        amount = super().absorb(target, dealer, amount)
         digestion = next((s for s in target.statuses if s.name == "Digestion"), None)
-        if digestion is not None and amount > 0 and not target.has("BlockDamage"):
+        if digestion is not None and amount > 0 and target.alive and target.hp > 0:  # a head already down absorbs nothing
             absorbed = min(digestion.value, amount)
             digestion.value -= absorbed
             amount -= absorbed
-            if dealer is not None and dealer.side == "team":
-                self.absorbed += absorbed
+            self.score_absorbed(target, dealer, absorbed, "Digestion")
             if digestion.value <= 0:
                 target.statuses.remove(digestion)
                 self.release(target, "spat out")
-        return super().receive(target, dealer, amount)
+        return amount
+
+    def score_absorbed(self, target: Fighter, dealer: Fighter | None, amount: float, status: str) -> None:
+        super().score_absorbed(target, dealer, amount, status)
+        if target.side == "enemy" and dealer is not None and dealer.side == "team" and amount > 0:
+            self.taken[target.name] = self.taken.get(target.name, 0.0) + amount
+            if status == "Digestion":
+                self.absorbed += amount
+            else:
+                self.cocooned += amount
 
     def reduce_hp(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
         dealt = super().reduce_hp(target, dealer, amount)
         if target.side == "enemy" and dealer is not None and dealer.side == "team":
             self.taken[target.name] = self.taken.get(target.name, 0.0) + dealt
+            self.hp_taken[target.name] = self.hp_taken.get(target.name, 0.0) + dealt
         return dealt
 
     def die(self, target: Fighter, dealer: Fighter | None) -> None:
@@ -664,6 +686,11 @@ def simulate_hydra(knowledge: Any, roster: dict[str, Any], team: list[dict[str, 
                                for f in team_templates},
         "damage_by_head": {name: round(statistics.mean(r["by_head"].get(name, 0) for r in results))
                            for name in dict.fromkeys([h.name for h in heads] + [n for r in results for n in r["by_head"]])},
+        # The HP part of the damage: what Cocoons and Digestion absorbed left out.
+        "hp_damage": round(statistics.mean(sum(r["hp_by_head"].values()) for r in results)),
+        "hp_damage_by_head": {name: round(statistics.mean(r["hp_by_head"].get(name, 0) for r in results))
+                              for name in dict.fromkeys([h.name for h in heads] + [n for r in results for n in r["by_head"]])},
+        "cocoon_absorbed_per_battle": round(statistics.mean(r["cocooned"] for r in results)),
         "decapitations": {head: {"runs": len(turns), "mean_turn": round(statistics.mean(turns), 1)}
                           for head, turns in decapitations.items()},
         "devours": devour_summary(results, runs) if sim.devour else None,
@@ -723,7 +750,14 @@ def hydra_assumptions(sim: HydraSimulator, assumed_limit: bool, limit: int, defa
         "is Hexed. Heads use their skills newest-first with their own AI rules from the game's code (Mischief uses A2 "
         "only with a buff other than Share Damage on it; Decay's A3 goes to the most injured head), and pick which "
         "champion to hit with the game's shared Clever brain scoring (damage estimated as normal hits).",
-        "Wrath counts every hit on it (not poison or HP Burn, not while under Vengeance); at 15 it takes Vengeance "
+        "The score counts damage the heads' Cocoons (Decay's Life Barrier, 20% of the head's MAX HP for 4 turns) and "
+        "Digestion absorb, as the game's result does; a Shield's doesn't. Damage empties a Shield, then a Cocoon, then "
+        "Digestion, then takes HP (Shield before Digestion and Cocoon before Digestion are recorded; Shield before "
+        "Cocoon is assumed). A Cocoon can't be removed or stolen; one placed over another keeps the larger amount "
+        "(assumed). Leech, Lifesteal and the like heal from the HP part of a hit only, so a hit a Cocoon or Digestion "
+        "absorbs whole heals nothing (assumed).",
+        "Wrath counts every hit on it, those its Cocoon absorbs too (not poison or HP Burn, not while under "
+        "Vengeance); at 15 it takes Vengeance "
         "and hits every champion. A decapitated Wrath hits the other heads (Death Throes); that damage is the head's, "
         "so it isn't counted in the team's score (assumed).",
         f"The battle ends after {limit} turns by anyone, when every head is down, or when the team is dead"
@@ -745,6 +779,6 @@ def devour_note(sim: HydraSimulator) -> str:
                "linked to its head).")
     return ("Feast follows the game's code: Ravening's Hunger counter (the champion with the most CRIT DMG first, then "
             "weighted by CRIT DMG) counts down on each Ravening head's turn, and a head that isn't digesting swallows "
-            "the champion at 0. Digestion absorbs damage on the head (it doesn't score) until it breaks and the champion "
-            "is spat out, or runs out of turns and the champion dies. " + release + " A swallowed or digested champion "
-            "can't be revived (digested: assumed).")
+            "the champion at 0. Digestion absorbs damage on the head (it scores, as in the game's result) until it "
+            "breaks and the champion is spat out, or runs out of turns and the champion dies. " + release + " A "
+            "swallowed or digested champion can't be revived (digested: assumed).")

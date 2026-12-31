@@ -547,3 +547,57 @@ def test_fire_mark_on_a_head_is_not_a_hit_for_wraths_counter(knowledge):
     battle.use_skill(torment, lash, notes)
     assert f"FireMark {round(torment.max_hp * 0.25)} on Head of Torment" in notes
     assert battle.hit_counter(torment).value == 0
+
+
+def test_digestion_absorbed_damage_scores_for_the_champion_and_the_head(knowledge):
+    sim, battle, (poisoner, medic, tank, decay, torment) = devour_battle(knowledge)
+    medic.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, medic)
+    battle.receive(decay, poisoner, 400)
+    assert decay.hp == decay.max_hp  # all of it into Digestion
+    assert poisoner.damage_dealt == pytest.approx(400)
+    assert battle.taken["Head of Decay"] == pytest.approx(400) and battle.hp_taken.get("Head of Decay", 0) == 0
+
+
+def test_a_head_already_at_0_hp_absorbs_nothing_with_its_digestion(knowledge):
+    sim, battle, (poisoner, medic, tank, decay, torment) = devour_battle(knowledge)
+    medic.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, medic)
+    decay.hp = 0.0  # waiting for its hit's passives before it is decapitated
+    battle.receive(decay, poisoner, 400)
+    assert next(s for s in decay.statuses if s.name == "Digestion").value == pytest.approx(1000)
+    assert poisoner.damage_dealt == 0 and battle.absorbed == 0
+
+
+def test_a_shield_then_a_cocoon_then_digestion_take_damage_before_hp(knowledge):
+    # A recorded fight: a hit on a digesting head emptied its Shield, then went into Digestion; poison on a digesting
+    # head emptied its Cocoon, then went into Digestion.
+    sim, battle, (poisoner, medic, tank, decay, torment) = devour_battle(knowledge)
+    medic.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, medic)  # Digestion 1000
+    decay.statuses += [battle_sim.Status("Cocoon", 4, decay, True, 200.0), battle_sim.Status("Shield", 2, decay, True, 100.0)]
+    battle.receive(decay, poisoner, 1250)
+    assert [s.name for s in decay.statuses] == ["Digestion"] and battle.digesting(decay)
+    assert next(s for s in decay.statuses if s.name == "Digestion").value == pytest.approx(50)
+    assert decay.hp == decay.max_hp and not medic.alive  # still inside
+    assert battle.cocooned == pytest.approx(200) and battle.absorbed == pytest.approx(950)
+    assert poisoner.damage_dealt == pytest.approx(1150)  # the Shield's 100 doesn't score
+
+
+def test_a_hit_its_cocoon_absorbs_still_counts_for_wrath(knowledge):
+    # A recorded fight: Vengeance after 19 hits on Wrath, 10 of them taken whole by its Cocoon.
+    battle, (hero, decay, torment) = wrath_battle(knowledge)
+    torment.statuses.append(battle_sim.Status("Cocoon", 4, decay, True, 1e9))
+    jab(battle, hero, torment)
+    assert torment.hp == torment.max_hp and battle.hit_counter(torment).value == 1
+    assert battle.cocooned > 0 and battle.taken["Head of Torment"] == pytest.approx(battle.cocooned)
+
+
+def test_the_score_adds_absorbed_damage_to_hp_damage(knowledge):
+    with_devour(knowledge)
+    result = hydra_sim.simulate_hydra(knowledge, STATE, team("Tank", "Medic"), "Normal", runs=3, turn_limit=60)
+    absorbed = result["devours"]["damage_absorbed"] + result["cocoon_absorbed_per_battle"]
+    assert result["devours"]["damage_absorbed"] > 0
+    assert result["damage"]["mean"] == pytest.approx(result["hp_damage"] + absorbed, abs=2)
+    assert sum(result["damage_by_head"].values()) == pytest.approx(result["damage"]["mean"], abs=4)
+    assert sum(result["hp_damage_by_head"].values()) == pytest.approx(result["hp_damage"], abs=4)

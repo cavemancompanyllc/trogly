@@ -76,8 +76,19 @@ KIND_GROUPS = {
     "StatusChangeDamageMultiplier_KindId": ("BloodRage", "MinotaurIncreaseDamage"),
     "FireMark_KindId": ("FireMark",),
     "BlockDamage_KindId": ("BlockDamage",), "Unkillable_KindId": ("Unkillable",), "ReviveOnDeath_KindId": ("ReviveOnDeath",),
-    "Taunt_KindId": ("Taunt",), "TimeBomb_KindId": ("TimeBomb",),
+    "Taunt_KindId": ("Taunt",), "TimeBomb_KindId": ("TimeBomb",), "Cocoon_KindId": ("Cocoon",),
 }
+# Buffs that hold an amount of damage they take before HP, set when placed from the placing effect's formula (a Shield;
+# the Hydra's Life Barrier is the Cocoon status, 0.2*TRG_HP of the head's MAX HP). A recorded Hydra fight shows a
+# Shield emptied before Digestion and a Cocoon emptied before Digestion, never a Shield and a Cocoon on one hit: Shield
+# before Cocoon is assumed. Damage a Cocoon absorbs scores as damage dealt; a Shield's doesn't (the same fight's result
+# counted every Cocoon and Digestion point and no Shield point). A status placed again over one still standing keeps
+# the larger amount (as a Shield does; assumed for Cocoon: the fight never placed one over another).
+ABSORBING_STATUSES = ("Shield", "Cocoon")
+SCORING_ABSORBERS = {"Cocoon"}
+# Buffs no removal or steal takes: Life Barrier "cannot be removed or stolen" (Rotten Ward's text). Unlike special
+# statuses they are still buffs (buff counts, the Mischief head's buff check).
+UNREMOVABLE_STATUSES = {"Cocoon"}
 # Control debuffs (relationAppliesControlEffect): Master Hexer's text lists them among those it won't extend.
 CONTROL_STATUSES = {"Stun", "Freeze", "Sleep", "Provoke", "Fear1", "Fear2", "Petrification"}
 # The scope prefix of an effect that applies once a turn per relation target (canUniqueApplyForRelationTargetCurrentTurn).
@@ -1110,7 +1121,7 @@ class Battle:
                     continue
                 context.went_off = True
                 removing = [s for s in target.statuses if s.buff == (kind == "RemoveBuff") and not s.special
-                            and (selected is None or s.name in selected)]
+                            and s.name not in UNREMOVABLE_STATUSES and (selected is None or s.name in selected)]
                 limit = removal_count(effect, context.skill, len(removing))
                 for status in removing[:limit]:
                     target.statuses.remove(status)
@@ -1449,7 +1460,8 @@ class Battle:
             if chance is not None and self.rng.random() >= chance:
                 continue
             context.went_off = True
-            taking = [s for s in target.statuses if s.buff and not s.special and (selected is None or s.name in selected)]
+            taking = [s for s in target.statuses if s.buff and not s.special and s.name not in UNREMOVABLE_STATUSES
+                      and (selected is None or s.name in selected)]
             for status in taking[:removal_count(effect, context.skill, len(taking))]:
                 target.statuses.remove(status)
                 context.removed += 1
@@ -1928,13 +1940,7 @@ class Battle:
     def receive(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
         if target.has("BlockDamage"):
             return 0.0
-        shield = next((s for s in target.statuses if s.name == "Shield"), None)
-        if shield and shield.value > 0:
-            absorbed = min(shield.value, amount)
-            shield.value -= absorbed
-            amount -= absorbed
-            if shield.value <= 0:
-                target.statuses.remove(shield)
+        amount = self.absorb(target, dealer, amount)
         protector = next((s for s in target.statuses if status_family(s.name) == "ShareDamage" and s.producer and s.producer.alive
                           and s.producer is not target), None)
         if protector is not None:
@@ -1942,6 +1948,30 @@ class Battle:
             amount -= shared
             self.reduce_hp(protector.producer, dealer, shared)
         return self.reduce_hp(target, dealer, amount)
+
+    def absorb(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
+        """The target's absorbing buffs (ABSORBING_STATUSES, in that order) take what they can of the damage; one emptied
+        is removed. Returns the damage left for HP. A Cocoon's share scores for its dealer (score_absorbed). A fighter
+        already down (0 HP, waiting for its hit's passives) absorbs nothing."""
+        if not target.alive or target.hp <= 0:
+            return amount
+        for name in ABSORBING_STATUSES:
+            holder = next((s for s in target.statuses if s.name == name), None)
+            if holder is None or holder.value <= 0 or amount <= 0:
+                continue
+            absorbed = min(holder.value, amount)
+            holder.value -= absorbed
+            amount -= absorbed
+            if name in SCORING_ABSORBERS:
+                self.score_absorbed(target, dealer, absorbed, name)
+            if holder.value <= 0:
+                target.statuses.remove(holder)
+        return amount
+
+    def score_absorbed(self, target: Fighter, dealer: Fighter | None, amount: float, status: str) -> None:
+        """Damage a status absorbed that the game still counts as dealt (Cocoon, the Hydra's Digestion)."""
+        if dealer is not None and dealer.side != target.side and amount > 0:
+            dealer.damage_dealt += amount
 
     def reduce_hp(self, target: Fighter, dealer: Fighter | None, amount: float) -> float:
         if amount <= 0 or not target.alive:
@@ -2046,8 +2076,8 @@ class Battle:
         if turns > 0 and not moved:
             turns += self.duration_bonus(name, buff, context, target, notes)
         value = 0.0
-        if name == "Shield":
-            value = self.shield_value(context, target)
+        if name in ABSORBING_STATUSES:
+            value = self.absorb_value(name, context, target)
         existing = next((s for s in target.statuses if s.name == name and not (self.sim.stacks_apart(name) or name == "Burn")), None)
         # A counterattack's status on the champion whose turn it is skips that turn's countdown too: in recorded Clan
         # Boss fights Ezio's counter placed Decrease DEF 60% (2 turns) on the Demon Lord during its turn 15 times, and
@@ -2101,9 +2131,10 @@ class Battle:
                 notes.append(f"{passive.get('skill_name')}: {name} +{extra} turn")
         return bonus
 
-    def shield_value(self, context: "SkillContext", target: Fighter) -> float:
+    def absorb_value(self, name: str, context: "SkillContext", target: Fighter) -> float:
+        """What an absorbing buff (ABSORBING_STATUSES) holds as placed: the formula of the skill's effect placing it."""
         for effect in context.skill.effects:
-            if effect["kind"] == "ApplyBuff" and any(s["name"] == "Shield" for s in effect.get("statuses") or []) and effect.get("multiplier"):
+            if effect["kind"] == "ApplyBuff" and any(s["name"] == name for s in effect.get("statuses") or []) and effect.get("multiplier"):
                 return self.value(effect, context, target) or 0.0
         return 0.0
 
@@ -2401,6 +2432,11 @@ class Resolver:
             if name == "REL_TRG_CUR_HP":
                 return target.hp
             return float(not target.alive or target.hp <= 0)  # targetIsDying, relationTargetIsDead
+        if name == "RelationTargetCocoonValue":
+            # What the relation target's Cocoon still holds (Yannica's Elven Judgment adds 15% of it to her hit).
+            if target is None:
+                raise formula.Unsupported(name)
+            return sum(s.value for s in target.statuses if s.name == "Cocoon" and s.value > 0)
         if name == "relationProducerIsAlly":
             producer = self.related_producer or (owner if self.owner_produces else None)
             if producer is None:

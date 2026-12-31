@@ -3360,3 +3360,77 @@ def test_a_passive_naming_its_own_kind_waits_for_it_outside_a_turns_start(knowle
     battle.turn_owner = hero
     battle.fire(hero, battle_sim.SKILL_PHASES, [], kinds={"Damage"})
     assert hero.hp == pytest.approx(hero.max_hp / 2)
+
+
+def test_a_cocoon_holds_its_placing_formula(knowledge):
+    # Rotten Ward's shape: ApplyBuff Cocoon at 0.2*TRG_HP, the target's MAX HP.
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.hp = tank.max_hp / 2
+    ward = {**effect("ApplyBuff", "Target", "0.2*TRG_HP", statuses=[("Cocoon", 4)]), "id": 801}
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("A3", "Rotten Ward", 8, 5, 0, None, [ward]), tank)
+    battle.apply_effect(ward, context, [hero, tank], [boss], [])
+    cocoon = next(s for s in tank.statuses if s.name == "Cocoon")
+    assert cocoon.value == pytest.approx(0.2 * tank.max_hp) and cocoon.turns == 4 and cocoon.buff
+    # Placed by another fighter: it counts down at the end of each of the holder's turns, gone after the 4th (a recorded
+    # Hydra fight: Wrath's Cocoon showed 4, 3, 2, 1 turns and was gone after Wrath's 4th turn).
+    for _ in range(3):
+        battle.end_turn(tank)
+    assert any(s.name == "Cocoon" for s in tank.statuses)
+    battle.end_turn(tank)
+    assert not any(s.name == "Cocoon" for s in tank.statuses)
+
+
+def test_a_cocoon_cant_be_removed_or_stolen_but_still_counts_as_a_buff(knowledge):
+    # Life Barrier "cannot be removed or stolen".
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    boss.statuses = [battle_sim.Status("IncreaseAttack25", 2, boss, True), battle_sim.Status("Cocoon", 4, boss, True, 5000.0)]
+    strip = {**effect("RemoveBuff", "Target"), "id": 703, "params": STEAL_ALL}
+    battle.apply_effect(strip, battle_sim.SkillContext(hero, battle_sim.Skill("A2", "Strip", 3, 0, 0, None, [strip]), boss),
+                        [hero, tank], [boss], [])
+    assert [(s.name, s.value) for s in boss.statuses] == [("Cocoon", 5000.0)] and boss.count_of(True) == 1
+    boss.statuses.insert(0, battle_sim.Status("IncreaseAttack25", 2, boss, True))
+    steal = {**effect("StealBuff", "Target"), "id": 704, "params": STEAL_ALL}
+    battle.apply_effect(steal, battle_sim.SkillContext(hero, battle_sim.Skill("A3", "Hidden Gun", 3, 0, 0, None, [steal]), boss),
+                        [hero, tank], [boss], [])
+    assert [s.name for s in boss.statuses] == ["Cocoon"]
+    assert [s.name for s in hero.statuses] == ["IncreaseAttack25"]
+
+
+def test_a_fighter_already_at_0_hp_absorbs_nothing_with_its_cocoon(knowledge):
+    # Waiting for its hit's passives before it dies (dies_after_hit): the Cocoon takes no more damage and scores none.
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.hp = 0.0
+    cocoon = battle_sim.Status("Cocoon", 4, tank, True, 1000.0)
+    tank.statuses = [cocoon]
+    battle.receive(tank, boss, 500)
+    assert cocoon.value == pytest.approx(1000) and boss.damage_dealt == 0
+
+
+def test_a_cocoon_absorbs_damage_before_hp_scores_it_and_goes_when_emptied(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.statuses = [battle_sim.Status("Cocoon", 4, tank, True, 1000.0)]
+    assert battle.receive(tank, boss, 600) == 0  # all of it into the Cocoon, none into HP
+    assert tank.hp == tank.max_hp and tank.statuses[0].value == pytest.approx(400)
+    assert boss.damage_dealt == pytest.approx(600)  # absorbed by a Cocoon still counts as dealt
+    battle.receive_fixed(tank, boss, 1000, related_status="ContinuousDamage5p", scales_by_hp=True)  # damage over time too
+    assert tank.statuses == [] and tank.hp == pytest.approx(tank.max_hp - 600)
+    assert boss.damage_dealt == pytest.approx(1600)
+
+
+def test_damage_empties_a_shield_before_a_cocoon_and_only_the_cocoon_part_scores(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.statuses = [battle_sim.Status("Cocoon", 4, tank, True, 200.0), battle_sim.Status("Shield", 2, tank, True, 100.0)]
+    battle.receive(tank, boss, 250)
+    assert [(s.name, s.value) for s in tank.statuses] == [("Cocoon", pytest.approx(50))]
+    assert boss.damage_dealt == pytest.approx(150) and tank.hp == tank.max_hp
+
+
+def test_formulas_read_a_relation_targets_cocoon(knowledge):
+    # Valla's Piercing Blade checks Cocoon_KindId; Yannica's Elven Judgment reads RelationTargetCocoonValue.
+    _, battle, hero, boss, context = one_battle(knowledge)
+    resolver = battle_sim.Resolver(battle, hero, boss, context)
+    assert resolver.call("RelationTargetHasEffectOfKind", ["Cocoon_KindId"]) == 0
+    assert resolver.value("RelationTargetCocoonValue") == 0
+    boss.statuses.append(battle_sim.Status("Cocoon", 2, boss, True, 3000.0))
+    assert resolver.call("RelationTargetHasEffectOfKind", ["Cocoon_KindId"]) == 1
+    assert resolver.value("RelationTargetCocoonValue") == pytest.approx(3000)
