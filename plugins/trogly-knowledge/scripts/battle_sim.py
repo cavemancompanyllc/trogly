@@ -82,7 +82,34 @@ STATUS_SKILL_DAMAGE_PHASE = "AfterSkillUsed"
 STATUS_DAMAGE_TARGETS = {"OwnerAllies"}
 # Effect kinds that roll their own chance: a blessing's cooldown starts only once that roll passes (SkillContext.went_off).
 ROLLED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "IncreaseStamina", "ReduceStamina", "ExtraTurn", "DestroyStats",
-                "PassiveReflectDamage", "DetonateContinuousDamage"}
+                "PassiveReflectDamage", "DetonateContinuousDamage", "TransferDebuff", "ReduceCooldown",
+                "IncreaseCooldown"}
+# Debuff transfers (TransferDebuff). The effect data names only where the debuffs go; from whom and how many are only in
+# the skill text ("transferring all debuffs from all allies to the target", "1 random debuff from this Champion to the
+# target"). Other wordings (to this Champion, to a random enemy, from the ally with the most debuffs, "each hit") are
+# reported as not simulated. Recorded Clan Boss fights (22 uses of Redemptive Fervor): every debuff left every ally,
+# Masahiro included, Stun too, even when it then didn't land on the boss (immune, resisted, or the boss already at 10
+# debuffs); the ones that landed kept their turns and named the transferring champion as their producer.
+TRANSFER_TEXT = re.compile(r"(?<!each hit )transfer(?:s|ring)? (all debuffs|(?:an?|one|\d+) random debuffs?) from "
+                           r"(this Champion|all allies) to (?:the|a) target", re.IGNORECASE)
+TRANSFER_DESTINATIONS = {"Target", "RelationTarget"}
+# Cooldown changes. Which skills they change is only in the text: one at random ("a random Skill", "one of the target's
+# Skills at random", "1 random Skill of each ally"), a skill the text names ("the cooldown of this Champion's Holy Sword
+# skill"), otherwise every skill but the A1 (also a set skill, whose knowledge entry has no text).
+COOLDOWN_KINDS = {"ReduceCooldown", "IncreaseCooldown"}
+ONE_SKILL_TEXT = re.compile(r"\b(?:a|1|one) random (?:active )?skill\b|\b(?:one|1) of\b[^.]*?\bskills?\b"
+                            r"|\ba random ally\S* (?:active )?skill\b", re.IGNORECASE)
+# A sentence that changes a cooldown (not one that only mentions one: "if a skill's cooldown was reset").
+COOLDOWN_CHANGE_TEXT = re.compile(r"\b(?:decreas|increas|reset|reduc)\w* the cooldowns? (?:of|on)\b", re.IGNORECASE)
+# "Decreases the cooldown of this Skill by 1 turn", "resets the cooldown of this skill": the skill being used.
+THIS_SKILL_TEXT = re.compile(r"\b(?:decreas|increas|reset|reduc)\w* the cooldowns? (?:of|on) this skill\b", re.IGNORECASE)
+# "decreasing the cooldown of that skill" (Phasing: an ally's skill in use): not simulated.
+THAT_SKILL_TEXT = re.compile(r"\bthat skill\b", re.IGNORECASE)
+# Skill sets whose text mixes wordings (Unfair Fight: one of the target's Skills, or all of them instead), or names one
+# champion while the effect reaches all (Psychic Overload: the ally with the highest Turn Meter), are reported.
+# A transfer tied to a hit at this phase ("Before attacking, ... transferring"): it happens before that hit (recorded:
+# Redemptive Fervor's transfer came before its damage every time it landed).
+BEFORE_HIT_PHASE = "BeforeEffectProcessed"
 # Counterattacks. A passive one (Full Synchronization's 35%, the Retribution mastery, the Counterattack sets) rolls on
 # each hit its condition accepts; the Counterattack buff's own effect (StatusCounterattack) counters every hit from an
 # enemy's skill. Its holder then uses its A1 on the attacker once that enemy's skill is over. Recorded Clan Boss fights
@@ -119,11 +146,12 @@ SUPPORTED_KINDS = {"Damage", "ApplyBuff", "ApplyDebuff", "Heal", "Revive", "Incr
                    "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects", "ActionForVisualization",
                    "ChangeCalculatedDamage", "PassiveReflectDamage", "DetonateContinuousDamage", "DestroyStats",
                    "SetSpecificHeroCounter", "ExcludeHitType", "ChangeDefenceModifier", "PassiveChangeStats",
-                   "SetHeroCounter", "ActivateSkill", COUNTER_KIND}
+                   "SetHeroCounter", "ActivateSkill", "TransferDebuff", COUNTER_KIND}
 # Passive effects that do something when set off (the rest change damage or block effects, handled where those happen).
+# A passive debuff transfer (Sleeping Sage, Sacrificial Servant) moves debuffs to its owner: not simulated, reported.
 TRIGGERED_KINDS = SUPPORTED_KINDS - {"ChangeDamageMultiplier", "PassiveBlockDebuff", "PassiveBlockEffect", "AddIgnoredEffects",
                                      "ActionForVisualization", "ChangeCalculatedDamage", "ExcludeHitType",
-                                     "ChangeDefenceModifier"}
+                                     "ChangeDefenceModifier", "TransferDebuff"}
 # A change to a hit's DEF modifier (Back to the Abyss's extra 25% on bosses, Helmsmasher, Slayer): the hit itself
 # applies those in this phase (defence_changes), so they are never set off on their own.
 DEFENCE_CHANGE_KIND = "ChangeDefenceModifier"
@@ -249,7 +277,14 @@ def text_settings(effect: dict[str, Any], skill: dict[str, Any]) -> dict[str, An
         named = ACTIVATE_TEXT.search(description)
         if named:
             settings["activated_skill"] = named.group(1).strip()
+    if effect.get("kind") in COOLDOWN_KINDS:
+        settings["cooldown_text"] = description
     return settings
+
+
+def cooldown_sentences(text: str) -> list[str]:
+    """The sentences of a skill text that speak of cooldowns."""
+    return [s for s in TEXT_SENTENCE.split(text) if "cooldown" in s.lower()]
 
 
 def in_calculated_stats(effect: dict[str, Any]) -> bool:
@@ -511,6 +546,10 @@ class Battle:
         self.pending_counters: list[tuple[Fighter, Fighter | None]] = []
         self.countering: Fighter | None = None  # the champion whose counterattack is being played
         self.skill_depth = 0  # skill uses under way (an activated skill runs inside the one that activated it)
+        # The skill the turn's owner chose, and how its own effects change its cooldown ("Decreases the cooldown of this
+        # Skill by 1 turn"): applied once its cooldown starts after the use (take_turn).
+        self.turn_skill: Skill | None = None
+        self.own_cooldown_shift = 0
 
     # Passive effect kinds only one kind of encounter acts on (the Hydra's Hunger counters, the Chimera's Trials).
     encounter_kinds: frozenset[str] = frozenset()
@@ -588,9 +627,11 @@ class Battle:
             return
         skill = self.choose_skill(actor)
         if skill is not None:
+            self.turn_skill, self.own_cooldown_shift = skill, 0
             self.use_skill(actor, skill, notes)
+            self.turn_skill = None
             if skill.cooldown:
-                actor.cooldowns[skill.label] = skill.cooldown
+                actor.cooldowns[skill.label] = max(skill.cooldown + self.own_cooldown_shift, 0)
         for fighter in self.fighters:
             if fighter.alive:
                 self.fire(fighter, TURN_END_PHASES, notes)
@@ -686,9 +727,13 @@ class Battle:
         chosen = target if target is not None else self.pick_target(actor, skill, allies, enemies)
         context = SkillContext(actor=actor, skill=skill, chosen=chosen)
         self.skill_depth += 1
-        for effect in skill.effects:
+        for effect in before_hit_order(skill.effects):
             if effect.get("passive"):
                 continue
+            hit = hit_before(effect, skill.effects)
+            if hit is not None:
+                # Its RelationTarget is the hit's target, not yet reached: the targets that hit is about to have.
+                context.relation_targets = self.effect_targets(hit, context, allies, enemies) or []
             self.apply_effect(effect, context, allies, enemies, notes)
         if actor.alive:
             self.status_damage_after_skill(actor, skill, notes)
@@ -993,13 +1038,15 @@ class Battle:
                 if actor not in self.extra_turns:
                     self.extra_turns.insert(0, actor)
                 notes.append("extra turn")
+        elif kind == "TransferDebuff":
+            self.transfer_debuffs(effect, context, targets, chance, allies, enemies, notes)
         elif kind in ("ReduceCooldown", "IncreaseCooldown"):
-            turns = int(round(self.value(effect, context, actor) or 1))
-            for target in targets:
-                for label, left in target.cooldowns.items():
-                    if label == "A1":
-                        continue
-                    target.cooldowns[label] = max(left - turns, 0) if kind == "ReduceCooldown" else left + turns
+            # Its chance is rolled like any other (recorded Clan Boss fights: Cycle of Magic's 5% went off 3 times in
+            # 123 turn starts).
+            if chance is not None and self.rng.random() >= chance:
+                return
+            context.went_off = True
+            self.change_cooldowns(effect, context, targets)
         elif kind in ("RemoveDebuff", "RemoveBuff"):
             selected = self.selected_statuses(effect)
             for target in targets:
@@ -1040,6 +1087,94 @@ class Battle:
             target.destroyed[key] = target.destroyed.get(key, 0.0) + taken
             target.stats[key] -= taken
             notes.append(f"{target.name} {key} -{round(100 * target.destroyed.get(key, 0.0) / max(target.base.get(key, 1.0), 1.0))}%")
+
+    def change_cooldowns(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter]) -> None:
+        """ReduceCooldown and IncreaseCooldown on the skills COOLDOWN_KINDS describes, by the effect's turns (all of
+        them for a reset of this skill). A change to the skill its owner is using this turn waits until that skill's
+        cooldown starts (take_turn), or the change would be overwritten."""
+        actor = context.actor
+        sentences = [s for s in cooldown_sentences(effect.get("cooldown_text") or context.skill.description or "")
+                     if COOLDOWN_CHANGE_TEXT.search(s)]
+        one = [s for s in sentences if ONE_SKILL_TEXT.search(s)]
+        own = [s for s in sentences if THIS_SKILL_TEXT.search(s)]
+        rest = [s for s in sentences if s not in one and s not in own]
+        why = None
+        if any(THAT_SKILL_TEXT.search(s) for s in sentences):
+            why = "the skill it changes is another champion's skill in use"
+        elif (one and (own or rest)) or (own and rest):
+            why = "its text mixes cooldown wordings that the effect data doesn't tell apart"
+        elif one and effect.get("target") in ("AllAllies", "AllEnemies") and not re.search(r"\beach\b", " ".join(one), re.I):
+            why = "its text names one champion, its effect all of them"
+        elif own and (context.passive or context.skill not in actor.skills):
+            why = "the skill it changes isn't one this simulator plays"
+        elif own and context.skill is self.turn_skill and self.skill_depth > 1:
+            why = "the skill in use this turn activated itself again"
+        if why:
+            self.sim.miss(actor, f"{context.skill.name}: {effect['kind']} ({why})")
+            return
+        turns = int(round(self.value(effect, context, actor) or 1))
+        if own and re.search(r"\breset", " ".join(own), re.IGNORECASE):
+            turns = max(context.skill.cooldown, 1)
+        change = -turns if effect["kind"] == "ReduceCooldown" else turns
+        for target in targets:
+            others = [label for label in target.cooldowns if label != "A1"]
+            if own:
+                if target is not actor or context.skill.label not in others:
+                    continue
+                if context.skill is self.turn_skill:
+                    self.own_cooldown_shift += change
+                    continue
+                labels = [context.skill.label]
+            elif one:
+                pool = [label for label in others if target.cooldowns[label] > 0 or effect["kind"] == "IncreaseCooldown"]
+                labels = [self.rng.choice(pool)] if pool else []
+            else:
+                named = [s.label for s in target.skills if s.label in others and s.name
+                         and any(s.name.lower() in sentence.lower() for sentence in sentences)]
+                labels = named or others
+            for label in labels:
+                target.cooldowns[label] = max(target.cooldowns[label] + change, 0)
+
+    def transfer_debuffs(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter],
+                         chance: float | None, allies: list[Fighter], enemies: list[Fighter], notes: list[str]) -> None:
+        """Moves debuffs from the transferring champion (or all its allies) to the enemy target, as TRANSFER_TEXT reads
+        the skill text. One chance roll for the whole transfer. Each moved debuff leaves its holder whether or not it
+        then lands: on the target it is placed like any debuff (immunities, ACC against RES, the debuff limit), with
+        its turns left and the transferring champion as its producer. Nothing moves without one living enemy to take
+        the debuffs; a transfer to several targets is reported."""
+        actor = context.actor
+        found = TRANSFER_TEXT.search(context.skill.description or "")
+        if found is None or effect.get("target") not in TRANSFER_DESTINATIONS:
+            self.sim.miss(actor, f"{context.skill.name}: TransferDebuff (the text names a source or destination the "
+                                 "simulator doesn't read)")
+            return
+        recipients = [t for t in targets if t in enemies and t.alive]
+        if len(recipients) > 1:
+            # Thornchain Malison: a random debuff to each stunned target, one move per target; not simulated.
+            self.sim.miss(actor, f"{context.skill.name}: TransferDebuff to several targets")
+            return
+        if not recipients:
+            return  # nobody to take them (the hit killed the target): the debuffs stay where they are
+        if chance is not None and self.rng.random() >= chance:
+            return
+        context.went_off = True
+        amount, source = found.group(1).lower(), found.group(2).lower()
+        givers = [a for a in allies if a.alive] if source == "all allies" else [actor]
+        each = None if amount.startswith("all") else (int(amount.split()[0]) if amount[0].isdigit() else 1)
+        moved: list[Status] = []
+        for giver in givers:
+            debuffs = [s for s in giver.statuses if not s.buff and not s.special]
+            if each is not None:
+                debuffs = self.rng.sample(debuffs, min(each, len(debuffs)))
+            for status in debuffs:
+                giver.statuses.remove(status)
+                moved.append(status)
+        for status in moved:
+            # Not the team's own debuff placement: kept out of the debuff odds (tallies).
+            self.place_status({"name": status.name, "turns": status.turns}, False, None, context, recipients[0], notes,
+                              counted=False)
+        if moved:
+            notes.append(f"transfers {len(moved)} debuffs")
 
     def set_counter(self, effect: dict[str, Any], context: "SkillContext", targets: list[Fighter]) -> None:
         """SetSpecificHeroCounter: sets a named counter on each target to the effect's formula (For My Sins:
@@ -1769,11 +1904,12 @@ class Battle:
     # Buffs and debuffs
 
     def place_status(self, status: dict[str, Any], buff: bool, chance: float | None, context: "SkillContext",
-                     target: Fighter, notes: list[str]) -> None:
+                     target: Fighter, notes: list[str], counted: bool = True) -> None:
         name = status["name"]
         actor = context.actor
-        # Debuff odds are reported for the player's team only; the boss's own debuffs aren't counted.
-        tally = self.tallies.setdefault(name, Tally()) if not buff and actor.side == "team" else None
+        # Debuff odds are reported for the player's team only; the boss's own debuffs aren't counted, nor (`counted`)
+        # debuffs a transfer moves.
+        tally = self.tallies.setdefault(name, Tally()) if not buff and actor.side == "team" and counted else None
         if tally:
             tally.attempted += 1
         if chance is not None and self.rng.random() >= chance:
@@ -1897,6 +2033,27 @@ def removal_count(effect: dict[str, Any], skill: Skill, present: int) -> int:
         return present if int(count) <= 0 else min(int(count), present)
     text = (skill.description or "").lower()
     return present if re.search(r"remov\w* all\b", text) else min(1, present)
+
+
+def hit_before(effect: dict[str, Any], effects: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The hit of the same skill a debuff transfer goes off before (relation phase BeforeEffectProcessed), if any."""
+    relation = effect.get("relation") or {}
+    if effect.get("kind") != "TransferDebuff" or BEFORE_HIT_PHASE not in (relation.get("phases") or []):
+        return None
+    return next((e for e in effects if e.get("kind") == "Damage" and e.get("id") is not None
+                 and e.get("id") == relation.get("effect_id")), None)
+
+
+def before_hit_order(effects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A skill's effects in play order: a debuff transfer tied to a hit before it comes just ahead of that hit."""
+    early = [e for e in effects if hit_before(e, effects) is not None]
+    ordered: list[dict[str, Any]] = []
+    for effect in effects:
+        if any(e is effect for e in early):
+            continue
+        ordered += [e for e in early if hit_before(e, effects) is effect]
+        ordered.append(effect)
+    return ordered
 
 
 def default_priority(skills: list[Skill]) -> list[str]:
@@ -2749,6 +2906,21 @@ def assumptions(sim: Simulator) -> list[str]:
         "the battle's one random stream, so a team with a counter source plays different seeded runs than before "
         "counters were simulated. A counter goes straight at its attacker: nothing redirects it (Mischief's redirect, "
         "Provoke; unverified).",
+        "A debuff transfer (Redemptive Fervor: all debuffs from all allies to the target) reads its source and count "
+        "from the skill text. Every moved debuff leaves its holder, then lands on the enemy like any debuff: immunities, "
+        "ACC against RES, the 10-debuff limit; it keeps its turns and the transferring champion becomes its producer "
+        "(recorded Clan Boss fights). One chance roll for the whole transfer, one resist roll per moved debuff, allies "
+        "in slot order, and a moved debuff the target already has keeping the longer duration are assumed. Nothing "
+        "moves when no living enemy is left to take the debuffs (assumed). Moved debuffs don't count in the debuff "
+        "odds. A transfer to the transferring champion itself, to a random enemy, to several targets, from one chosen "
+        "ally, or on each hit isn't simulated.",
+        "An effect that reduces or raises cooldowns rolls its chance (Cycle of Magic: 5%; recorded Clan Boss fights). "
+        "Which skills it changes comes from the text: one at random (\"a random Skill\", \"one of the target's Skills "
+        "at random\"), the skill it names, the skill being used (\"this skill\"; a reset leaves it ready once its "
+        "cooldown starts), otherwise every skill but the A1. A decrease picks among skills on cooldown, an increase "
+        "among all (assumed). A set skill has no text in the knowledge file, so it changes every skill (assumed). A "
+        "text that mixes these wordings (Unfair Fight), names one champion where the effect reaches all (Psychic "
+        "Overload), or changes another champion's skill in use (Phasing) is reported as not simulated.",
     ]
     if sim.fallback_statuses:
         notes.append("This knowledge file predates the export of status effect types, so "

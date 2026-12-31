@@ -2694,3 +2694,379 @@ def test_a_once_per_turn_counter_rolls_no_more_that_turn_once_booked(knowledge, 
     battle.use_skill(boss, boss_skill(aoe(hits=2)), second := [])
     assert counters(first) == ["Duelist counterattacks"] and counters(second) == []
     assert battle.rng.random.taken == [0.9, 0.1]
+
+
+# Debuff transfers (TransferDebuff)
+
+FERVOR_TEXT = ("Attacks 1 enemy. Before attacking, has a 75% chance of transferring all debuffs from all allies to the "
+               "target. Heals all allies by 25% of this Champion's MAX HP.")
+
+
+def transfer_battle(knowledge, roll=0.99):
+    sim = battle_sim.Simulator(knowledge, STATE)
+    stage = sim.clan_boss_stage("Nightmare", "Void")["stage"]
+    hero, tank, boss = sim.fresh_copy(sim.team_fighters([{"champion": "Poisoner"}, {"champion": "Tank"}])
+                                      + [sim.boss_fighter(stage, None)])
+    battle = battle_sim.Battle(sim, [hero, tank, boss], 1, record=False)
+    battle.rng.random = lambda: roll  # 0.99: every chance passes and nothing is resisted; 0.0: everything is resisted
+    return sim, battle, hero, tank, boss
+
+
+def transfer_skill(description=FERVOR_TEXT, chance=None, phase="BeforeEffectProcessed", target="RelationTarget"):
+    hit = {**effect("Damage", multiplier="1*ATK"), "id": 501}
+    move = {**effect("TransferDebuff", target, chance=chance), "id": 502,
+            "relation": {"effect_id": 501, "kinds": [], "phases": [phase]}}
+    return battle_sim.Skill("A2", "Redemptive Fervor", 0, 0, 0, "AliveEnemies", [hit, move], description=description)
+
+
+def debuffs(fighter):
+    return sorted((s.name, s.turns, s.producer.name) for s in fighter.statuses if not s.buff)
+
+
+def test_a_transfer_moves_every_allys_debuffs_to_the_target_with_their_turns(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 1, boss, False))
+    tank.statuses += [battle_sim.Status("DecreaseDefence60", 2, boss, False),
+                      battle_sim.Status("IncreaseAttack25", 2, tank, True)]
+    battle.use_skill(hero, transfer_skill(), [])
+    assert debuffs(hero) == [] and debuffs(tank) == []
+    assert [s.name for s in tank.statuses] == ["IncreaseAttack25"]  # buffs stay
+    # Recorded: a moved debuff keeps its turns and names the transferring champion as its producer.
+    assert debuffs(boss) == [("DecreaseAttack25", 1, "Poisoner"), ("DecreaseDefence60", 2, "Poisoner")]
+
+
+def test_a_transferred_debuff_leaves_its_holder_even_when_the_target_cannot_take_it(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    tank.statuses.append(battle_sim.Status("Stun", 1, boss, False))  # the boss is immune to Stun
+    boss.statuses += [battle_sim.Status("ContinuousDamage5p", 2, hero, False) for _ in range(10)]  # at the limit
+    battle.use_skill(hero, transfer_skill(), [])
+    assert debuffs(hero) == [] and debuffs(tank) == []
+    assert {s.name for s in boss.statuses} == {"ContinuousDamage5p"}
+
+
+def test_a_transferred_debuff_can_be_resisted(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge, roll=0.0)
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    battle.use_skill(hero, transfer_skill(), notes := [])
+    assert debuffs(hero) == [] and debuffs(boss) == []
+    assert "Demon Lord resists DecreaseAttack25" in notes
+
+
+def test_a_failed_transfer_roll_moves_nothing(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    battle.use_skill(hero, transfer_skill(chance=0.5), [])
+    assert debuffs(tank) == [("DecreaseAttack25", 2, "Demon Lord")] and debuffs(boss) == []
+
+
+def test_a_transfer_from_this_champion_takes_its_own_random_debuffs_only(knowledge):
+    text = "Attacks 1 enemy. Has a 50% chance of transferring 1 random debuff from this Champion to the target."
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.statuses += [battle_sim.Status("DecreaseAttack25", 2, boss, False), battle_sim.Status("DecreaseSpeed30", 2, boss, False)]
+    tank.statuses.append(battle_sim.Status("DecreaseDefence60", 2, boss, False))
+    battle.use_skill(hero, transfer_skill(text, phase="AfterDamageDealt"), [])
+    assert len(debuffs(hero)) == 1 and debuffs(tank) == [("DecreaseDefence60", 2, "Demon Lord")]
+    moved = [name for name, _, _ in debuffs(boss)]
+    assert len(moved) == 1 and moved[0] in {"DecreaseAttack25", "DecreaseSpeed30"} and moved[0] not in {n for n, _, _ in debuffs(hero)}
+
+
+@pytest.mark.parametrize("text, target", [
+    # Curse Feeder's shape: the debuffs go to this Champion.
+    ("Attacks all enemies. After attacking, transfers all debuffs except [Stun] from all allies to this Champion.",
+     "RelationTarget"),
+    # Unburdening Strike's shape: its text has the supported sentence, but this effect's destination is the allies.
+    ("Before attacking, transfers 1 random debuff from all allies to this Champion. Transfers all debuffs from this "
+     "Champion to the target.", "AllAllies"),
+])
+def test_a_transfer_the_simulator_cannot_read_is_reported_and_moves_nothing(knowledge, text, target):
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    tank.statuses.append(battle_sim.Status("DecreaseDefence60", 2, boss, False))
+    battle.use_skill(hero, transfer_skill(text, target=target), [])
+    assert debuffs(hero) == [("DecreaseAttack25", 2, "Demon Lord")] and debuffs(tank) == [("DecreaseDefence60", 2, "Demon Lord")]
+    assert any(item.startswith("Redemptive Fervor: TransferDebuff") for item in sim.missing["Poisoner"])
+
+
+def test_a_transfer_before_attacking_lands_before_the_hit(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    battle.use_skill(hero, transfer_skill(), notes := [])
+    placed = notes.index("DecreaseAttack25 on Demon Lord")
+    hit = next(i for i, note in enumerate(notes) if note.split()[0] in ("crit", "hits") and "Demon Lord" in note)
+    assert placed < hit
+
+
+def test_a_passive_transfer_is_reported_not_simulated(knowledge):
+    knowledge.raw["skills"]["13"] = skill("Sleeping Sage [P]", targets=None, effects=[{
+        **effect("TransferDebuff", "AllEnemies"), "passive": True,
+        "relation": {"effect_id": None, "kinds": [], "phases": ["AfterTurnStarted"]}}],
+        description="Has a 75% chance of transferring any debuffs placed on an ally to this Champion.")
+    result = simulate(knowledge, runs=1)
+    assert "passive Sleeping Sage [P]: TransferDebuff" in result["not_simulated"]["Poisoner"]
+
+
+@pytest.mark.parametrize("roll, left", [(0.5, 3), (0.01, 2)])
+def test_a_cooldown_change_rolls_its_chance(knowledge, roll, left):
+    _, battle, hero, _, boss = transfer_battle(knowledge, roll=roll)
+    hero.cooldowns = {"A1": 0, "A2": 3}
+    cycle = {**effect("ReduceCooldown", "Owner", chance=0.05, condition="isOwnersTurn"), "id": 5003421, "passive": True}
+    battle.turn_owner = hero
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Cycle of Magic", 0, 0, 0, None, [cycle]), hero, passive=True)
+    battle.apply_effect(cycle, context, [hero], [boss], [])
+    assert hero.cooldowns["A2"] == left
+
+
+def test_a_transfer_of_n_random_debuffs_moves_exactly_n(knowledge):
+    text = "Attacks 1 enemy. Has a 75% chance of transferring 2 random debuffs from this Champion to the target."
+    _, battle, hero, _, boss = transfer_battle(knowledge)
+    hero.statuses += [battle_sim.Status(name, 2, boss, False)
+                      for name in ("DecreaseAttack25", "DecreaseSpeed30", "DecreaseDefence60")]
+    battle.use_skill(hero, transfer_skill(text, phase="AfterEffectProcessed"), [])
+    left, moved = {n for n, _, _ in debuffs(hero)}, {n for n, _, _ in debuffs(boss)}
+    assert len(left) == 1 and len(moved) == 2 and left | moved == {"DecreaseAttack25", "DecreaseSpeed30", "DecreaseDefence60"}
+
+
+def test_a_transfer_on_each_hit_is_reported_and_moves_nothing(knowledge):
+    text = "Attacks 1 enemy 2 times. Each hit transfers a random debuff from this Champion to the target."
+    sim, battle, hero, _, boss = transfer_battle(knowledge)
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    battle.use_skill(hero, transfer_skill(text, phase="AfterDamageDealt"), [])
+    assert debuffs(hero) == [("DecreaseAttack25", 2, "Demon Lord")] and debuffs(boss) == []
+    assert any(item.startswith("Redemptive Fervor: TransferDebuff") for item in sim.missing["Poisoner"])
+
+
+def after_hit_transfer(battle, hero, recipients):
+    move = transfer_skill(phase="AfterDamageDealt").effects[1]
+    context = battle_sim.SkillContext(hero, transfer_skill(phase="AfterDamageDealt"), recipients[0],
+                                      relation_targets=list(recipients))
+    allies = [f for f in battle.fighters if f.side == hero.side]
+    battle.apply_effect(move, context, allies, [f for f in battle.fighters if f.side != hero.side], [])
+
+
+def test_a_transfer_whose_target_is_dead_moves_nothing(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    boss.alive = False  # the hit killed it
+    after_hit_transfer(battle, hero, [boss])
+    assert debuffs(hero) == [("DecreaseAttack25", 2, "Demon Lord")] and debuffs(boss) == []
+
+
+def test_a_transfer_never_moves_debuffs_onto_an_ally(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    after_hit_transfer(battle, hero, [tank])
+    assert debuffs(hero) == [("DecreaseAttack25", 2, "Demon Lord")] and debuffs(tank) == []
+
+
+def test_a_transfer_to_several_targets_is_reported_and_moves_nothing(knowledge):
+    sim, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.side = boss.side  # a second enemy
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    after_hit_transfer(battle, hero, [boss, tank])
+    assert debuffs(hero) == [("DecreaseAttack25", 2, "Demon Lord")] and debuffs(boss) == [] and debuffs(tank) == []
+    assert "Redemptive Fervor: TransferDebuff to several targets" in sim.missing["Poisoner"]
+
+
+def test_moved_debuffs_stay_out_of_the_debuff_odds(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    battle.use_skill(hero, transfer_skill(), [])
+    assert debuffs(boss) == [("DecreaseAttack25", 2, "Poisoner")]
+    assert "DecreaseAttack25" not in battle.tallies
+
+
+def test_a_transfer_before_a_hit_goes_to_that_hits_target(knowledge):
+    # An earlier hit of the same skill left its own target as the relation target; the transfer before the second
+    # hit goes where that hit is about to go (the most injured enemy).
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    tank.side = boss.side
+    tank.hp = tank.max_hp / 2
+    hero.statuses.append(battle_sim.Status("DecreaseAttack25", 2, boss, False))
+    first = {**effect("Damage", multiplier="1*ATK"), "id": 500}
+    second = {**effect("Damage", "MostInjuredEnemy", multiplier="1*ATK"), "id": 501}
+    move = {**effect("TransferDebuff", "RelationTarget"), "id": 502,
+            "relation": {"effect_id": 501, "kinds": [], "phases": ["BeforeEffectProcessed"]}}
+    two_hits = battle_sim.Skill("A2", "Redemptive Fervor", 0, 0, 0, "AliveEnemies", [first, second, move],
+                                description=FERVOR_TEXT)
+    battle.use_skill(hero, two_hits, [], target=boss)
+    assert debuffs(tank) == [("DecreaseAttack25", 2, "Poisoner")] and debuffs(boss) == []
+
+
+def cooldown_change(knowledge, kind, text, cooldowns):
+    _, battle, hero, _, boss = transfer_battle(knowledge, roll=0.01)
+    battle.rng.choice = lambda pool: pool[0]
+    hero.cooldowns = dict(cooldowns)
+    change = {**effect(kind, "Owner", chance=0.05), "id": 1, "passive": True}
+    change.update(battle_sim.text_settings(change, {"description": text}))  # as a mastery's effect gets it
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Cycle of Magic", 0, 0, 0, None, [change]), hero,
+                                      passive=True)
+    battle.apply_effect(change, context, [hero], [boss], [])
+    return hero.cooldowns
+
+
+CYCLE_TEXT = "Has a 5% chance of decreasing the cooldown of a random Skill by 1 turn at the start of every turn."
+
+
+@pytest.mark.parametrize("cooldowns, expected", [
+    ({"A1": 0, "A2": 3, "A3": 2}, {"A1": 0, "A2": 2, "A3": 2}),  # one skill, not both
+    ({"A1": 0, "A2": 0, "A3": 2}, {"A1": 0, "A2": 0, "A3": 1}),  # one on cooldown, not a ready one
+])
+def test_a_cooldown_decrease_on_a_random_skill_changes_one_skill_on_cooldown(knowledge, cooldowns, expected):
+    assert cooldown_change(knowledge, "ReduceCooldown", CYCLE_TEXT, cooldowns) == expected
+
+
+def test_a_cooldown_increase_on_a_random_skill_can_reach_a_ready_one(knowledge):
+    text = "Has a 50% chance of increasing the cooldown of one of the target's Skills by 1 turn at random."
+    assert cooldown_change(knowledge, "IncreaseCooldown", text, {"A1": 0, "A2": 0, "A3": 2}) == {"A1": 0, "A2": 1, "A3": 2}
+
+
+def test_a_cooldown_change_that_names_a_skill_changes_that_skill(knowledge):
+    text = "Attacks 1 enemy. Resets the cooldown of this Champion's Rally skill if the target is killed."
+    assert cooldown_change(knowledge, "ReduceCooldown", text, {"A1": 0, "A2": 3, "A3": 2}) == {"A1": 0, "A2": 3, "A3": 1}
+
+
+def test_a_cooldown_change_without_text_changes_every_skill_but_the_a1(knowledge):
+    # A set skill: its knowledge entry has no text.
+    assert cooldown_change(knowledge, "ReduceCooldown", "", {"A1": 0, "A2": 3, "A3": 2}) == {"A1": 0, "A2": 2, "A3": 1}
+
+
+@pytest.mark.parametrize("text, target, why", [
+    # Unfair Fight's shape: one of the target's Skills, or all of them instead.
+    ("Each hit has a 30% chance of increasing the cooldown of one of the target's Skills by 1 turn at random. Increases "
+     "the cooldowns of all of the target's Skills by 1 turn instead if this Champion has less than 50% HP.", "Owner",
+     "mixes cooldown wordings"),
+    # Psychic Overload's shape: one ally in the text, all allies in the effect data.
+    ("If the cooldown increase is successful, will also decrease the cooldown of one random skill (by 1 turn) of the "
+     "ally with the highest Turn Meter.", "AllAllies", "names one champion"),
+    # Phasing's shape: an ally's skill in use.
+    ("Whenever an ally uses an Active Skill, has a 20% chance of decreasing the cooldown of that skill by 1 turn.",
+     "Owner", "another champion's skill"),
+])
+def test_a_cooldown_change_the_text_does_not_settle_is_reported_and_changes_nothing(knowledge, text, target, why):
+    sim, battle, hero, _, boss = transfer_battle(knowledge, roll=0.01)
+    hero.cooldowns = {"A1": 0, "A2": 3, "A3": 2}
+    change = {**effect("ReduceCooldown", target), "id": 1, "passive": True}
+    change.update(battle_sim.text_settings(change, {"description": text}))
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Overload", 0, 0, 0, None, [change]), hero, passive=True)
+    battle.apply_effect(change, context, [hero], [boss], [])
+    assert hero.cooldowns == {"A1": 0, "A2": 3, "A3": 2}
+    assert any(item.startswith("Overload: ReduceCooldown") and why in item for item in sim.missing["Poisoner"])
+
+
+def own_cooldown_turn(knowledge, text):
+    _, battle, hero, _, boss = transfer_battle(knowledge)
+    jab = hero.skills[0]
+    own = battle_sim.Skill("A2", "Faster Than The Eye", 0, 4, 0, "AliveEnemies",
+                           [{**effect("Damage", multiplier="1*ATK"), "id": 601},
+                            {**effect("ReduceCooldown", "Producer"), "id": 602}], description=text)
+    other = battle_sim.Skill("A3", "Rally", 0, 5, 0, "AliveAllies", [])
+    hero.skills, hero.priority = [jab, own, other], ["A2", "A1"]
+    hero.cooldowns = {"A1": 0, "A2": 0, "A3": 5}
+    hero.turns_taken = 1  # past the first turn: cooldowns count down at the start
+    battle.take_turn(hero)
+    return hero.cooldowns
+
+
+def test_a_decrease_of_this_skill_shortens_the_cooldown_it_starts(knowledge):
+    cooldowns = own_cooldown_turn(knowledge, "Attacks all enemies. Decreases the cooldown of this skill by 1 turn.")
+    assert cooldowns == {"A1": 0, "A2": 3, "A3": 4}  # A3 only counted down at the turn's start
+
+
+def test_a_reset_of_this_skill_leaves_it_ready(knowledge):
+    cooldowns = own_cooldown_turn(knowledge, "Attacks 1 enemy. Resets the cooldown of this skill if the target is killed.")
+    assert cooldowns == {"A1": 0, "A2": 0, "A3": 4}
+
+
+def test_a_change_to_this_skill_from_a_passive_is_reported(knowledge):
+    sim, battle, hero, _, boss = transfer_battle(knowledge, roll=0.01)
+    hero.cooldowns = {"A1": 0, "A2": 3, "A3": 2}
+    change = {**effect("ReduceCooldown", "Owner"), "id": 1, "passive": True}
+    change.update(battle_sim.text_settings(change, {"description": "Decreases the cooldown of this skill by 1 turn."}))
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("P", "Overload", 0, 0, 0, None, [change]), hero, passive=True)
+    battle.apply_effect(change, context, [hero], [boss], [])
+    assert hero.cooldowns == {"A1": 0, "A2": 3, "A3": 2}
+    assert any(item.startswith("Overload: ReduceCooldown") for item in sim.missing["Poisoner"])
+
+
+FASTER_TEXT = "Attacks all enemies. Decreases the cooldown of this skill by 1 turn when attacking under a buff."
+
+
+def own_skill(label="A2", name="Faster Than The Eye", cooldown=4, text=FASTER_TEXT, extra=(), chance=None, target="Producer"):
+    return battle_sim.Skill(label, name, 0, cooldown, 0, "AliveEnemies",
+                            [{**effect("Damage", multiplier="1*ATK"), "id": 601},
+                             {**effect("ReduceCooldown", target, chance=chance), "id": 602}, *extra], description=text)
+
+
+def test_a_held_change_belongs_to_one_use_of_the_skill(knowledge):
+    # A2 goes off with its 1-turn decrease, then A1 twice, then A2 again without it: that cooldown starts at full.
+    _, battle, hero, _, boss = transfer_battle(knowledge)
+    roll = {"value": 0.01}
+    battle.rng.random = lambda: roll["value"]
+    hero.skills, hero.priority = [hero.skills[0], own_skill(chance=0.5)], ["A2", "A1"]
+    hero.cooldowns, hero.turns_taken = {"A1": 0, "A2": 0}, 1
+    battle.take_turn(hero)
+    assert hero.cooldowns["A2"] == 3
+    roll["value"] = 0.99
+    for _ in range(3):
+        battle.take_turn(hero)
+    assert hero.cooldowns["A2"] == 4
+
+
+def test_a_use_of_the_skill_outside_its_owners_turn_changes_its_cooldown_at_once(knowledge):
+    _, battle, hero, _, boss = transfer_battle(knowledge)
+    faster = own_skill()
+    hero.skills, hero.priority = [hero.skills[0], faster], ["A2", "A1"]
+    hero.cooldowns, hero.turns_taken = {"A1": 0, "A2": 0}, 1
+    battle.take_turn(hero)
+    assert hero.cooldowns["A2"] == 3
+    battle.use_skill(hero, faster, [])  # used again outside its owner's turn (no turn skill any more)
+    assert hero.cooldowns["A2"] == 2
+
+
+def test_an_activated_skill_that_resets_itself_is_ready_at_once_and_holds_nothing(knowledge):
+    _, battle, hero, _, boss = transfer_battle(knowledge)
+    bane = own_skill("A3", "Baneful Burst", 5, "Attacks all enemies. Resets the cooldown of this skill.")
+    trigger = battle_sim.Skill("A2", "Curse", 0, 4, 0, "AliveEnemies", [
+        {**effect("Damage", multiplier="1*ATK"), "id": 701},
+        {**effect("ActivateSkill", "Owner"), "id": 702, "activated_skill": "Baneful Burst"}])
+    hero.skills, hero.priority = [hero.skills[0], trigger, bane], ["A2", "A1"]
+    hero.cooldowns, hero.turns_taken = {"A1": 0, "A2": 0, "A3": 4}, 1
+    battle.take_turn(hero)
+    assert hero.cooldowns == {"A1": 0, "A2": 4, "A3": 0}
+
+
+def test_a_skill_activating_itself_during_its_own_use_is_reported(knowledge):
+    sim, battle, hero, _, boss = transfer_battle(knowledge)
+    faster = own_skill()
+    hero.skills, hero.cooldowns = [hero.skills[0], faster], {"A1": 0, "A2": 2}
+    battle.turn_skill, battle.skill_depth = faster, 2  # inside an activation of the skill the turn is using
+    context = battle_sim.SkillContext(hero, faster, boss)
+    battle.apply_effect(faster.effects[1], context, [hero], [boss], [])
+    assert hero.cooldowns["A2"] == 2 and battle.own_cooldown_shift == 0
+    assert any("activated itself" in item for item in sim.missing["Poisoner"])
+
+
+def test_this_skill_changes_only_its_owners_cooldown(knowledge):
+    _, battle, hero, tank, boss = transfer_battle(knowledge)
+    faster = own_skill(target="AllAllies")  # synthetic: the change reaches every ally
+    hero.skills, hero.cooldowns = [hero.skills[0], faster], {"A1": 0, "A2": 3}
+    tank.cooldowns = {"A1": 0, "A2": 3}
+    battle.use_skill(hero, faster, [])
+    assert hero.cooldowns["A2"] == 2 and tank.cooldowns["A2"] == 3
+
+
+def test_a_sentence_that_only_mentions_a_cooldown_doesnt_count_as_a_wording(knowledge):
+    # Psychic Overload: its Stun sentence speaks of a cooldown increased to the max without changing one.
+    text = ("Attacks 1 enemy. Has a 75% chance of increasing the cooldown of 1 of the target's skills, at random, by 1 "
+            "turn. Has a 25% chance of placing a [Stun] debuff on the target for 1 turn if a skill has its cooldown "
+            "increased to the max.")
+    sim, battle, hero, _, boss = transfer_battle(knowledge, roll=0.01)
+    battle.rng.choice = lambda pool: pool[0]
+    hero.cooldowns = {"A1": 0, "A2": 0, "A3": 2}
+    change = {**effect("IncreaseCooldown", "Owner", chance=0.75), "id": 1}
+    context = battle_sim.SkillContext(hero, battle_sim.Skill("A2", "Psychic Overload", 0, 0, 0, None, [change],
+                                                             description=text), hero)
+    battle.apply_effect(change, context, [hero], [boss], [])
+    assert hero.cooldowns == {"A1": 0, "A2": 1, "A3": 2}
+    assert not sim.missing.get("Poisoner")
