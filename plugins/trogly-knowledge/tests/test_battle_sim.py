@@ -3886,3 +3886,197 @@ def test_a_reader_of_a_counter_only_reset_while_dead_stays_quiet_while_dead(know
     for _ in range(3):
         battle.take_turn(boss)
     assert hero.counters["hero:6"] == 1
+
+
+# Revives on a death (PassiveReviveOnDeathProcessing). Pyre's shape: when its owner is killed, a random other dead ally
+# comes back with full HP, if one is dead and the owner died this turn.
+PYRE = {**passive("Revive", "RandomRevivableAlly", "TRG_HP", "deadAlliesCount>1&&ownerIsDead&&didProducerDieThisTurn",
+                  "PassiveReviveOnDeathProcessing", kinds=(), effect_no=9101), "exclude": "Producer"}
+# A revive of its own owner when killed (Unkillable's shape).
+UNKILLABLE = passive("Revive", "Producer", "0.5*HP", "ownerIsDead", "PassiveReviveOnDeathProcessing", kinds=(),
+                     effect_no=9111)
+
+
+def on_death_battle(knowledge, effects=(PYRE,), cooldown=6, bonuses=(("Cooldown", 1),), description=""):
+    """The Poisoner gets a revive on death; Poisoner, Medic, Tank and the boss fight."""
+    knowledge.raw["skills"]["13"] = skill("Pyre [P]", cooldown, effects, targets=None, bonuses=bonuses,
+                                          description=description)
+    sim, battle, fighters = revive_battle(knowledge)
+    battle.choose_skill = lambda actor: None  # turns only start and end
+    return sim, battle, fighters
+
+
+def test_a_revive_of_others_on_its_owners_death_brings_back_a_dead_ally_with_full_hp(knowledge):
+    # The recorded fight: Pyre went off as its owner was killed, and the snapshot after showed the ally it revived at
+    # full HP, with no statuses, its Turn Meter one tick above 0; its owner stayed dead.
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge)
+    medic.stamina = 500
+    battle.die(medic, boss)
+    poisoner.statuses.append(battle_sim.Status("IncreaseAttack25", 2, poisoner, True))
+    battle.die(poisoner, boss)
+    assert medic.alive and medic.hp == medic.max_hp and medic.stamina == 0 and medic.statuses == []
+    assert not poisoner.alive and poisoner.statuses == []
+    assert [death["champion"] for death in battle.deaths] == ["Medic", "Poisoner"]
+    assert not any("PassiveReviveOnDeathProcessing" in item for item in sim.missing.get("Poisoner", set()))
+
+
+def test_a_revive_of_others_never_picks_its_own_dead_owner(knowledge):
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge)
+    battle.rng.choice = lambda pool: pool[0]  # the Poisoner comes first among the dead, were it in the pool
+    kill(medic)
+    battle.die(poisoner, boss)
+    assert medic.alive
+
+
+def test_a_revive_on_death_needs_another_dead_ally_and_then_waits_out_its_booked_cooldown(knowledge):
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge)
+    battle.die(poisoner, boss)  # no one else dead: nothing to revive, and the skill stays ready
+    assert poisoner.passive_cooldowns.get(13, 0) == 0
+    poisoner.alive, poisoner.hp = True, poisoner.max_hp
+    kill(medic)
+    battle.die(poisoner, boss)
+    assert medic.alive and poisoner.passive_cooldowns[13] == 5  # 6, one turn off booked
+    poisoner.alive, poisoner.hp = True, poisoner.max_hp
+    kill(tank)
+    battle.die(poisoner, boss)
+    assert not tank.alive  # on cooldown
+    poisoner.alive, poisoner.hp = True, poisoner.max_hp
+    for _ in range(6):  # the owner's turns count it down (not the first)
+        battle.take_turn(poisoner)
+    battle.die(poisoner, boss)
+    assert tank.alive
+
+
+def test_a_revive_on_death_goes_off_for_an_ally_killed_later_in_the_turn_its_owner_died(knowledge):
+    # Pyre's didProducerDieThisTurn: its owner, killed first with no one else dead, still revives an ally killed after
+    # it in the same turn; not one killed in a later turn. No cooldown here, so only the turn holds it back.
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, cooldown=0, bonuses=())
+    battle.die(poisoner, boss)
+    battle.die(medic, boss)
+    assert medic.alive and [death["champion"] for death in battle.deaths] == ["Poisoner"]
+    battle.take_turn(boss)
+    battle.die(tank, boss)
+    assert not tank.alive
+
+
+def test_a_revive_of_its_own_owner_saves_it_from_dying(knowledge):
+    # Recorded fights: none of 10 passive self-revives was logged as a death; the snapshot after showed the share of HP
+    # the effect names, no statuses, and a Turn Meter one tick above 0.
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, [UNKILLABLE], 3, ())
+    poisoner.stamina = 500
+    poisoner.statuses.append(battle_sim.Status("IncreaseAttack25", 2, poisoner, True))
+    battle.die(poisoner, boss)
+    assert poisoner.alive and poisoner.hp == poisoner.max_hp / 2 and poisoner.statuses == [] and poisoner.stamina == 0
+    assert battle.deaths == [] and poisoner.passive_cooldowns[13] == 3
+
+
+def test_a_block_revive_on_the_dying_owner_stops_its_revive_of_itself(knowledge):
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, [UNKILLABLE], 3, ())
+    poisoner.statuses.append(battle_sim.Status("BlockRevive", 2, boss, False))
+    battle.die(poisoner, boss)
+    assert not poisoner.alive and poisoner.statuses == [] and len(battle.deaths) == 1
+
+
+def test_a_revive_on_death_only_available_with_a_partner_waits_for_the_partner(knowledge):
+    # Recorded fights: Alika's and Skullcrown's revives on death didn't go off, ready, with their partner missing.
+    text = "Revives this Champion with 50% HP. [Only available when {} is on the same team.]"
+    for partner, saved in (("Tank", True), ("Demon Lord", False)):
+        sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, [UNKILLABLE], 3, (),
+                                                                     text.format(partner))
+        battle.die(poisoner, boss)
+        assert poisoner.alive == saved
+
+
+def test_a_passive_revives_tied_effect_after_it_goes_off_once_on_the_revived_owner(knowledge):
+    # Withstand's shape: a Block Damage buff tied to the revive, on AfterEffectProcessed, for the reviver itself.
+    block = passive("ApplyBuff", "RelationProducer", None, None, "AfterEffectProcessed", kinds=(), effect_id=9111,
+                    statuses=[("BlockDamage", 1)], effect_no=9112)
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, [UNKILLABLE, block], 8, ())
+    battle.die(poisoner, boss)
+    assert poisoner.alive and [s.name for s in poisoner.statuses] == ["BlockDamage"]
+
+
+def test_the_partner_and_cooldown_of_a_revive_on_death_come_from_its_skill():
+    sim = battle_sim.Simulator.__new__(battle_sim.Simulator)
+    sim.knowledge = type("K", (), {"types": {3: {"name": "Tank"}, 4: {"name": "Tanker"}}})()
+    one = skill("Pyre [P]", 6, [PYRE], targets=None, bonuses=(("Cooldown", 1),),
+                description="[Only available when Tank is on the same team.]")
+    assert sim.revive_on_death_settings(PYRE, one, 13, {}) == {"skill_cooldown": 5, "cooldown_skill_id": 13,
+                                                               "partner_ids": {3}}
+    assert sim.revive_on_death_settings(PYRE, one, 13, {"13": 1})["skill_cooldown"] == 6  # not booked
+    assert sim.revive_on_death_settings(UNKILLABLE, skill("U [P]", 0, [UNKILLABLE], targets=None), 13, {}) == {}
+    assert sim.revive_on_death_settings(passive("Heal", "Producer", "1"), one, 13, {}) == {}
+
+
+def test_a_blocked_revive_of_itself_still_starts_its_cooldown_so_its_owner_stays_dead(knowledge):
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, [UNKILLABLE], 3, ())
+    poisoner.statuses.append(battle_sim.Status("BlockRevive", 2, boss, False))
+    battle.die(poisoner, boss)
+    assert not poisoner.alive and poisoner.passive_cooldowns[13] == 3
+    battle.die(medic, boss)  # a later death: the dead owner's cooldown never counts down
+    assert not poisoner.alive
+
+
+def test_a_partner_named_in_the_text_counts_while_dead(knowledge):
+    text = "Revives this Champion with 50% HP. [Only available when Tank is on the same team.]"
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, [UNKILLABLE], 3, (), text)
+    battle.die(tank, boss)
+    battle.die(poisoner, boss)
+    assert poisoner.alive
+
+
+def test_ally_team_names_count_the_whole_team_by_hero_id(knowledge):
+    # A hero id is the type id without its last digit; the owner and the dead count, the other side doesn't.
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge)
+    poisoner.type_id, medic.type_id, tank.type_id, boss.type_id = 10891, 3914, 10905, 3916
+    kill(tank)
+    resolver = battle_sim.Resolver(battle, poisoner, None, None)
+    assert resolver.call("AllyTeamContainsHero", [10900.0]) == 1.0
+    assert resolver.call("AllyTeamContainsHero", [4770.0]) == 0.0
+    assert resolver.call("AllyTeamHeroCountWithId", [3910.0]) == 1.0
+    poisoner.type_id = 3916
+    assert resolver.call("AllyTeamHeroCountWithId", [3910.0]) == 2.0
+    assert resolver.value("AllyTeamMembersCount") == 3.0
+
+
+def test_a_revive_on_death_whose_condition_names_a_dead_partner_saves_its_owner(knowledge):
+    # Cimmerian Connection's shape: in a recorded fight it revived Conan with 50% HP while Valeria lay dead.
+    partner = passive("Revive", "Producer", "0.5*HP", "AllyTeamContainsHero(10900)&&ownerIsDead",
+                      "PassiveReviveOnDeathProcessing", kinds=(), effect_no=9121)
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, [partner], 3, ())
+    tank.type_id = 10905
+    battle.die(tank, boss)
+    battle.die(poisoner, boss)
+    assert poisoner.alive and poisoner.hp == poisoner.max_hp / 2 and battle.deaths[-1]["champion"] == "Tank"
+    assert not any("AllyTeamContainsHero" in item for item in sim.missing.get("Poisoner", set()))
+
+
+def test_a_debuff_a_champion_places_on_its_own_side_isnt_tallied(knowledge):
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge)
+    freeze = {"name": "Freeze", "turns": 1}
+    context = battle_sim.SkillContext(poisoner, poisoner.skills[0], poisoner, passive=True)
+    battle.place_status(freeze, False, None, context, poisoner, [])
+    assert "Freeze" not in battle.tallies
+    battle.place_status(freeze, False, None, context, boss, [])
+    assert battle.tallies["Freeze"].attempted == 1
+
+
+def test_the_dying_ones_own_revive_goes_before_a_teammates(knowledge):
+    # Pyre's owner died this turn; then the Medic, who revives itself at 50%, dies: its own revive saves it first, so
+    # Pyre (full HP) finds no one else dead and stays ready.
+    knowledge.raw["skills"]["23"] = skill("Unkillable [P]", 3, [UNKILLABLE], targets=None)
+    medic_type = next(t for t in knowledge.raw["champion_types"] if t["type_id"] == 2)
+    medic_type["skill_ids"] = [21, 22, 23]
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge)
+    battle.die(poisoner, boss)
+    battle.die(medic, boss)
+    assert medic.alive and medic.hp == medic.max_hp / 2 and poisoner.passive_cooldowns.get(13, 0) == 0
+
+
+def test_a_passive_revives_tied_turn_meter_after_it_goes_off_once(knowledge):
+    # Abominable Snogryn's shape: 30% Turn Meter tied to the revive on AfterEffectProcessed, for the reviver itself.
+    meter = passive("IncreaseStamina", "RelationProducer", "0.3*MAX_STAMINA", None, "AfterEffectProcessed", kinds=(),
+                    effect_id=9111, effect_no=9113)
+    sim, battle, (poisoner, medic, tank, boss) = on_death_battle(knowledge, [UNKILLABLE, meter], 3, ())
+    battle.die(poisoner, boss)
+    assert poisoner.alive and poisoner.stamina == pytest.approx(0.3 * sim.to_turn, rel=1e-6)

@@ -9,8 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import battle_sim  # noqa: E402
 import hydra_sim  # noqa: E402
 from knowledge_tools import Knowledge  # noqa: E402
-from test_battle_sim import (KNOWLEDGE, SELF_REVIVE, STATE, WHILE_DEAD_SPLIT, champion_type, effect,  # noqa: E402
-                              glorious_return, skill)
+from test_battle_sim import (KNOWLEDGE, PYRE, SELF_REVIVE, STATE, UNKILLABLE, WHILE_DEAD_SPLIT,  # noqa: E402
+                              champion_type, effect, glorious_return, skill)
 
 HEAD_STATS = {"health": 60_000, "attack": 500, "defence": 300, "speed": 90, "resistance": 50, "accuracy": 50,
               "critical_chance": 0.0, "critical_damage": 0.5}
@@ -761,3 +761,27 @@ def test_a_swallowed_champions_effects_that_run_while_dead_stay_quiet(knowledge)
     for _ in range(3):
         battle.fire(tank, battle_sim.TURN_START_PHASES, [])
     assert tank.counters.get("hero:4", 0) == 0 and tank.counters.get("hero:3", 0) == 0
+
+
+def test_a_digested_champion_with_a_revive_of_itself_on_death_stays_dead(knowledge):
+    sim, battle, (poisoner, medic, tank, decay, torment) = self_reviving_tank(knowledge, [UNKILLABLE])
+    tank.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, tank)
+    for _ in range(3):
+        battle.end_turn(decay)
+    assert battle.devours[0]["outcome"] == "digested"
+    assert not tank.alive and [death["champion"] for death in battle.deaths] == ["Tank"]
+
+
+def test_digestion_sets_off_a_revive_of_others_on_death_but_a_swallowed_owner_isnt_dead(knowledge):
+    # Assumed (no recorded fight had Pyre's owner swallowed): digestion kills, so the revive goes off then; while
+    # swallowed its owner hasn't died, so an ally's death leaves it quiet.
+    sim, battle, (poisoner, medic, tank, decay, torment) = self_reviving_tank(knowledge, [PYRE])
+    tank.statuses.append(battle_sim.Status("HungerCounter", -1, decay, False, 0.0, special=True))
+    swallow(battle, decay, tank)
+    battle.die(medic, torment)
+    assert not medic.alive
+    for _ in range(3):
+        battle.end_turn(decay)
+    assert battle.devours[0]["outcome"] == "digested"
+    assert medic.alive and not tank.alive
