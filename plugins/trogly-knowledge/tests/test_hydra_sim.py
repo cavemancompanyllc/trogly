@@ -723,6 +723,57 @@ def test_the_score_adds_absorbed_damage_to_hp_damage(knowledge):
     assert sum(result["hp_damage_by_head"].values()) == pytest.approx(result["hp_damage"], abs=4)
 
 
+def burn_battle(knowledge):
+    """Decay (100,000 MAX HP) holds the champion's HP Burn; Torment (60,000) carries Wrath's counter."""
+    battle, (hero, decay, torment) = wrath_battle(knowledge)
+    decay.stats["health"] = decay.hp = 100_000.0
+    decay.statuses.append(battle_sim.Status("Burn", 2, hero, False))
+    return battle, hero, decay, torment
+
+
+def test_an_hp_burn_tick_hits_every_living_head_for_a_share_of_its_own_max_hp(knowledge):
+    # Recorded fights: each tick hit the holder and every other living fighter on its side (all 4 Hydra heads), each
+    # for 3% of its own MAX HP, never of the holder's.
+    battle, hero, decay, torment = burn_battle(knowledge)
+    notes = []
+    battle.tick_statuses(decay, notes)
+    assert decay.max_hp - decay.hp == pytest.approx(3000)
+    assert torment.max_hp - torment.hp == pytest.approx(1800)
+    assert hero.hp == hero.max_hp  # the holder's side only
+    assert notes == ["HP Burn 4800"]
+    assert hero.damage_dealt == pytest.approx(4800)  # all of it the Burn's placer's
+    assert battle.taken == pytest.approx({"Head of Decay": 3000, "Head of Torment": 1800})
+    # Damage over time on a head beside the holder isn't a hit for Wrath's counter, and only the holder has the Burn.
+    assert battle.hit_counter(torment).value == 0
+    assert [s.name for s in torment.statuses if s.name == "Burn"] == []
+
+
+def test_each_head_an_hp_burn_reaches_takes_it_through_its_own_reduction_and_cocoon(knowledge):
+    # A recorded Hydra fight: a head beside the holder with a Cocoon had the tick's 20,000 go into the Cocoon whole.
+    battle, hero, decay, torment = burn_battle(knowledge)
+    battle.sim.status_factors["SimpleStoneSkin"] = {"stone_skin": 0.5, "stone_skin_hp_burn": 0.2}
+    torment.statuses.append(battle_sim.Status("SimpleStoneSkin", 2, torment, True))
+    battle.tick_statuses(decay, [])
+    assert decay.max_hp - decay.hp == pytest.approx(3000)  # the holder has no Stone Skin
+    assert torment.max_hp - torment.hp == pytest.approx(360)  # 1,800 under Torment's own Stone Skin (20% for HP Burn)
+    torment.hp = torment.max_hp
+    torment.statuses = [battle_sim.Status("Cocoon", 4, torment, True, 1e9)]
+    battle.tick_statuses(decay, [])
+    assert torment.hp == torment.max_hp and battle.cocooned == pytest.approx(1800)
+    assert battle.taken["Head of Torment"] == pytest.approx(360 + 1800)
+
+
+def test_an_hp_burn_tick_leaves_out_a_dead_head(knowledge):
+    battle, hero, decay, torment = burn_battle(knowledge)
+    torment.alive, torment.hp = False, 0.0
+    # Nothing of the tick goes to it, not even through a share of damage it still carried.
+    torment.statuses = [battle_sim.Status("ShareDamage50", 2, decay, True)]
+    notes = []
+    battle.tick_statuses(decay, notes)
+    assert decay.max_hp - decay.hp == pytest.approx(3000)
+    assert notes == ["HP Burn 3000"] and battle.taken == pytest.approx({"Head of Decay": 3000})
+
+
 def self_reviving_tank(knowledge, effects=SELF_REVIVE):
     """The Tank gets a skill that counts the turn starts while it is dead and revives it at the fourth."""
     knowledge.raw["skills"]["32"] = skill("Unbeatable [P]", targets=None, effects=effects)

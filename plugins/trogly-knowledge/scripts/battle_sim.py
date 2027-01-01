@@ -796,24 +796,38 @@ class Battle:
         actor.statuses = kept
 
     def tick_statuses(self, actor: Fighter, notes: list[str]) -> None:
-        """Poison, HP Burn, and heal over time act at the start of the holder's turn."""
+        """Poison, HP Burn, and heal over time act at the start of the holder's turn. Poison hits only its holder; an HP
+        Burn tick hits the holder and every other living fighter on its side (burn_tick)."""
         for status in list(actor.statuses):
             if status.name in POISON:
                 amount = actor.max_hp * POISON[status.name]
                 dealt = self.receive_fixed(actor, status.producer, amount, related_status=status.name, scales_by_hp=False)
                 notes.append(f"poison {round(dealt)}")
             elif status_family(status.name) == "Burn":
-                # HP Burn goes through the same status reduction (its kind, AoEContinuousDamage, has its own Stone
-                # Skin factor in DamageReductionByStatusEffects).
-                amount = actor.max_hp * HP_BURN_SHARE * self.status_reduction(actor, False, "AoEContinuousDamage")
-                dealt = self.receive_fixed(actor, status.producer, amount, related_status=status.name, scales_by_hp=True)
-                notes.append(f"HP Burn {round(dealt)}")
+                notes.append(f"HP Burn {round(self.burn_tick(actor, status))}")
             elif status.name in HEAL_OVER_TIME:
                 healed = self.heal(actor, actor.max_hp * HEAL_OVER_TIME[status.name])
                 notes.append(f"heals {round(healed)}")
             self.settle_deaths()
             if not actor.alive:
                 return
+
+    def burn_tick(self, holder: Fighter, status: "Status") -> float:
+        """One HP Burn tick at the start of its holder's turn: 3% of each reached fighter's own MAX HP to the holder and
+        every other living fighter on the holder's side, in the battle's fighter order, each through its own status
+        reduction (the kind AoEContinuousDamage has its own Stone Skin factor in DamageReductionByStatusEffects),
+        damage caps, shields and Cocoon, all credited to the Burn's placer. Only the holder carries the Burn, so what
+        asks "under an HP Burn" still reads the holder alone. Recorded fights: in 529 tick moments the hits reached
+        exactly the holder's living side (a Hydra fight: all 4 heads at the 20,000 cap, a Cocoon taking a head's
+        20,000 whole); 240 hits on a fighter other than the holder, with a MAX HP different from the holder's, were 3%
+        of the fighter's own MAX HP, none 3% of the holder's. Returns the damage dealt over all of them."""
+        dealt = 0.0
+        for target in [f for f in self.fighters if f.side == holder.side]:
+            if not target.alive:  # the dead, those fallen earlier in this tick included
+                continue
+            amount = target.max_hp * HP_BURN_SHARE * self.status_reduction(target, False, "AoEContinuousDamage")
+            dealt += self.receive_fixed(target, status.producer, amount, related_status=status.name, scales_by_hp=True)
+        return dealt
 
     # Skill choice (code, not AI)
 
@@ -2291,7 +2305,10 @@ class Battle:
         value = 0.0
         if name in ABSORBING_STATUSES:
             value = self.absorb_value(name, context, target)
-        existing = next((s for s in target.statuses if s.name == name and not (self.sim.stacks_apart(name) or name == "Burn")), None)
+        # HP Burn (stack_count 1) merges like any status that doesn't stack apart: recorded fights never showed two on one
+        # fighter (2,621 fighter snapshots under a Burn, 52 placements onto a burning fighter); the Burn kept the longer
+        # duration, and the one placed by another champion passed to the new placer.
+        existing = next((s for s in target.statuses if s.name == name and not self.sim.stacks_apart(name)), None)
         # A counterattack's status on the champion whose turn it is skips that turn's countdown too: in recorded Clan
         # Boss fights Ezio's counter placed Decrease DEF 60% (2 turns) on the Demon Lord during its turn 15 times, and
         # the boss still had all 2 turns of it (3 with Master Hexer) at the next turn, one at 1 turn refreshed included.
@@ -3358,7 +3375,12 @@ def assumptions(sim: Simulator) -> list[str]:
         "A skill aimed at living enemies (AliveEnemies) doesn't choose a target under Veil or Perfect Veil; its AoE hits "
         "and debuffs still land on them (recorded Clan Boss fights). With every enemy hidden it chooses among all of "
         "them (assumed).",
-        "Poison is 5% or 2.5% of max HP and HP Burn 3% at the start of the holder's turn, before the boss's damage caps.",
+        "Poison is 5% or 2.5% of max HP at the start of the holder's turn, before the boss's damage caps. An HP Burn "
+        "tick at the start of its holder's turn hits the holder and every other living fighter on its side for 3% of "
+        "each one's own max HP, each through its own damage caps, shields and Cocoon, credited to the Burn's placer "
+        "(recorded fights: all 4 Hydra heads at the 20,000 cap per tick; wave enemies each at 3% of their own max HP). "
+        "A fighter holds one HP Burn at most: a new one merges into it, keeping the longer duration. An HP Burn "
+        "activated by a skill (one tick out of turn) isn't simulated.",
         "Activating Poison (DetonateContinuousDamage) deals each Poison's remaining ticks at once, capped as one, and "
         "removes them, credited to the placer of the oldest Poison (recorded Clan Boss fights). A gate the skill text "
         "names (Da Vinci's Design: enemies under 4 or more debuffs) is applied from the text; the effect data doesn't "

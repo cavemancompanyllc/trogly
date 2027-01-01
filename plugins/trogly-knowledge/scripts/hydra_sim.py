@@ -790,6 +790,9 @@ def hydra_assumptions(sim: HydraSimulator, assumed_limit: bool, limit: int, defa
         "Vengeance); at 15 it takes Vengeance "
         "and hits every champion. A decapitated Wrath hits the other heads (Death Throes); that damage is the head's, "
         "so it isn't counted in the team's score (assumed).",
+        "An HP Burn tick on a head hits every living head, each at its own cap (recorded: all 4 heads at 20,000). A "
+        "neck is a living fighter on the heads' side, so the tick reaches it too (assumed: no recorded tick had a "
+        "neck standing).",
         f"The battle ends after {limit} turns by anyone, when every head is down, or when the team is dead"
         + (" (turn limit assumed: this knowledge file has none for Hydra)." if assumed_limit else "."),
     ]

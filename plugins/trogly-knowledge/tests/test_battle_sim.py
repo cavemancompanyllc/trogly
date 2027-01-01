@@ -1288,6 +1288,20 @@ def test_activation_deals_every_tick_left_capped_as_one_and_removes_the_poisons(
     assert [s.name for s in boss.statuses] == ["IncreasePoisoning25", "Burn"]  # HP Burn isn't activated
 
 
+def test_a_second_hp_burn_merges_into_the_first_and_ticks_once(knowledge):
+    # Recorded fights never showed two HP Burns on one fighter: one placed onto a burning fighter kept the longer
+    # duration, and one placed by another champion passed to that champion.
+    battle, hero, medic, boss = poison_battle(knowledge)
+    burn = {"name": "Burn", "turns": 3, "unresistable_condition": "1"}
+    battle.place_status(burn, False, None, battle_sim.SkillContext(hero, hero.skills[0], boss), boss, [])
+    battle.place_status({**burn, "turns": 2}, False, None, battle_sim.SkillContext(medic, medic.skills[0], boss), boss, [])
+    assert [(s.name, s.turns, s.producer) for s in boss.statuses] == [("Burn", 3, medic)]
+    notes = []
+    battle.tick_statuses(boss, notes)
+    assert notes == [f"HP Burn {round(boss.max_hp * 0.03)}"]  # one tick of 3% (this boss has no cap)
+    assert hero.damage_dealt == 0 and medic.damage_dealt == pytest.approx(boss.max_hp * 0.03)
+
+
 def test_activation_waits_for_the_debuff_count_its_text_names(knowledge):
     battle, hero, _, boss = poison_battle(knowledge)
     boss.statuses += [battle_sim.Status("ContinuousDamage5p", 2, hero, False) for _ in range(3)]
